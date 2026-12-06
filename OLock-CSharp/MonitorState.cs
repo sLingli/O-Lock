@@ -15,6 +15,11 @@ namespace OLock
     // 按返回的动作执行锁屏/睡眠，并负责刷新托盘图标。
     internal class MonitorStateMachine
     {
+        // 从缓冲期或演练后等待重连态切入在线监控前，要求连续确认的在线拍数。
+        // O+Connect 唤醒重连瞬间会先发出 1~2 轮短命局域网 HTTP(:8080) / [FM_SERVER] 连接（实测双连突刺可达 ~2.45s），
+        // 随后才建立持久的 ovmsocket 长连接；连续 4 秒（4 拍）确认可过滤抖动双连突刺，避免过早退出缓冲期引发误红/误睡眠。
+        internal const int RequiredConfirmTicks = 4;
+
         private AppConfig config;
         private readonly Action<string> info;
         private readonly Action<string> error;
@@ -32,6 +37,7 @@ namespace OLock
             IsWarmup = false;
             IsOnline = false;
             OfflineSeconds = 0;
+            ConnectConfirmCount = 0;
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
         }
@@ -48,6 +54,7 @@ namespace OLock
         public bool WaitReconnectAfterDrill { get; set; }
         public int WarmupRemaining { get; set; }
         public int OfflineSeconds { get; set; }
+        public int ConnectConfirmCount { get; set; }
         public bool WasLocked { get; set; }
         public DateTime LastCheckSuccessTime { get; set; }
         public long? LastCheckSuccessTickMs { get; set; }
@@ -68,6 +75,7 @@ namespace OLock
             IsOnline = false;
             WaitReconnectAfterDrill = false;
             OfflineSeconds = 0;
+            ConnectConfirmCount = 0;
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
             info("State: Waiting for app to start");
@@ -82,6 +90,7 @@ namespace OLock
             WaitReconnectAfterDrill = false;
             WarmupRemaining = warmupTime;
             OfflineSeconds = 0;
+            ConnectConfirmCount = 0;
             IsOnline = false;
             info($"State: Warmup started ({warmupTime}s)");
         }
@@ -96,6 +105,7 @@ namespace OLock
             WaitReconnectAfterDrill = false;
             WarmupRemaining = 0;
             OfflineSeconds = 0;
+            ConnectConfirmCount = 0;
             LastCheckSuccessTime = DateTime.Now;
             LastCheckSuccessTickMs = clockMs();
             info("State: Drill started, aligned to online monitoring state");
@@ -111,6 +121,7 @@ namespace OLock
             WaitReconnectAfterDrill = true;
             WarmupRemaining = 0;
             OfflineSeconds = 0;
+            ConnectConfirmCount = 0;
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
             info("State: Drill ended, waiting for phone reconnect before resuming lock guard");
@@ -128,7 +139,9 @@ namespace OLock
                 info("Screen unlocked");
                 if (WaitReconnectAfterDrill)
                 {
-                    // 演练后若手机仍未重连，屏幕解锁保持等待重连保护，不降级为缓冲期/常规等待，防止误锁
+                    // 演练后若手机仍未重连，屏幕解锁保持等待重连保护，不降级为缓冲期/常规等待，防止误锁；
+                    // 同时清零锁屏前残留的重连确认进度，避免解锁后与短命突刺拼接误判。
+                    ConnectConfirmCount = 0;
                     return MonitorAction.None;
                 }
                 ResetToWaiting();
@@ -171,10 +184,19 @@ namespace OLock
 
                 if (phoneConnected == true)
                 {
-                    WaitReconnectAfterDrill = false;
-                    IsOnline = true;
-                    OfflineSeconds = 0;
-                    info("State: Phone reconnected, normal monitoring resumed");
+                    ConnectConfirmCount++;
+                    if (ConnectConfirmCount >= RequiredConfirmTicks)
+                    {
+                        WaitReconnectAfterDrill = false;
+                        ConnectConfirmCount = 0;
+                        IsOnline = true;
+                        OfflineSeconds = 0;
+                        info("State: Phone reconnected, normal monitoring resumed");
+                    }
+                }
+                else if (phoneConnected == false)
+                {
+                    ConnectConfirmCount = 0;
                 }
                 return MonitorAction.None;
             }
@@ -187,7 +209,9 @@ namespace OLock
                 return MonitorAction.None;
             }
 
-            // 5. 缓冲期阶段 (黄色)：每秒检查，倒计时按真实秒数递减
+            // 5. 缓冲期阶段 (黄色)：每秒检查，倒计时按真实秒数递减；
+            // 需连续 RequiredConfirmTicks 拍检测到连接才视为持久会话建立并退出缓冲期，
+            // 确认期间不扣减 WarmupRemaining，断连则清零确认计数并正常扣减倒计时，null 跳过不计。
             if (IsWarmup)
             {
                 if (!appRunning)
@@ -198,14 +222,20 @@ namespace OLock
 
                 if (phoneConnected == true)
                 {
-                    IsWarmup = false;
-                    WarmupRemaining = 0;
-                    OfflineSeconds = 0;
-                    IsOnline = true;
-                    info("State: Phone connected (during warmup)");
+                    ConnectConfirmCount++;
+                    if (ConnectConfirmCount >= RequiredConfirmTicks)
+                    {
+                        IsWarmup = false;
+                        WarmupRemaining = 0;
+                        OfflineSeconds = 0;
+                        ConnectConfirmCount = 0;
+                        IsOnline = true;
+                        info("State: Phone connected (during warmup)");
+                    }
                 }
                 else if (phoneConnected == false)
                 {
+                    ConnectConfirmCount = 0;
                     WarmupRemaining--;
                     if (WarmupRemaining <= 0)
                     {

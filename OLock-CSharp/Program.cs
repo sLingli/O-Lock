@@ -122,8 +122,14 @@ namespace OLock
         private static string DescribeMonitorState()
         {
             if (monitor.IsWaitingForApp) return "WaitingForApp";
-            if (monitor.WaitReconnectAfterDrill) return "WaitReconnectAfterDrill";
-            if (monitor.IsWarmup) return $"Warmup({monitor.WarmupRemaining}s)";
+            if (monitor.WaitReconnectAfterDrill)
+                return monitor.ConnectConfirmCount > 0
+                    ? $"WaitReconnectAfterDrill(confirm {monitor.ConnectConfirmCount}/{MonitorStateMachine.RequiredConfirmTicks})"
+                    : "WaitReconnectAfterDrill";
+            if (monitor.IsWarmup)
+                return monitor.ConnectConfirmCount > 0
+                    ? $"Warmup({monitor.WarmupRemaining}s, confirm {monitor.ConnectConfirmCount}/{MonitorStateMachine.RequiredConfirmTicks})"
+                    : $"Warmup({monitor.WarmupRemaining}s)";
             if (monitor.IsOnline) return "Online";
             return $"Offline({monitor.OfflineSeconds}s)";
         }
