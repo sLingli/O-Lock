@@ -104,9 +104,39 @@ namespace OLock
         private static bool ownsSingleInstanceMutex;
         private static readonly CancellationTokenSource startupUpdateCts = new CancellationTokenSource();
 
+        internal const string RuntimeRestartArg = "--runtime-restart";
+        internal const string UpdatedRestartArg = "--updated";
+
+        internal readonly struct StartupLaunchOptions
+        {
+            public bool IsUpdatedRestart { get; init; }
+            public bool IsRuntimeRestart { get; init; }
+            public bool OpenTestWindow { get; init; }
+            public bool ShouldWaitForSingleInstance => IsUpdatedRestart || IsRuntimeRestart;
+            public bool ShouldSkipStartupUpdateCheck => IsRuntimeRestart;
+        }
+
+        internal static StartupLaunchOptions ParseStartupArgs(string[]? args)
+        {
+            if (args == null || args.Length == 0)
+                return default;
+
+            return new StartupLaunchOptions
+            {
+                IsUpdatedRestart = Array.Exists(args, a => string.Equals(a, UpdatedRestartArg, StringComparison.OrdinalIgnoreCase)),
+                IsRuntimeRestart = Array.Exists(args, a => string.Equals(a, RuntimeRestartArg, StringComparison.OrdinalIgnoreCase)),
+                OpenTestWindow = Array.Exists(args, a => string.Equals(a, "--test", StringComparison.OrdinalIgnoreCase))
+            };
+        }
+
         // 可注入测试钩子（默认直连真实系统查询）
         internal static Func<bool, Task<(bool AppRunning, bool? PhoneConnected)>> monitorFactsProvider = CheckMonitorFactsAsync;
         internal static Func<bool> screenLockedProvider = IsScreenLocked;
+        internal static Func<bool> sharedRuntimeHealthProbe = IsSharedRuntimeHealthy;
+        internal static Func<string?> currentExecutablePathProvider = UpdateService.GetCurrentExecutablePath;
+        private static int runtimeRestartAttempted = 0;
+
+        internal static void ResetRuntimeRestartStateForTest() => Interlocked.Exchange(ref runtimeRestartAttempted, 0);
 
         internal static void SetMainUiContextForTest(SynchronizationContext? ctx) => mainUiContext = ctx;
 
@@ -147,8 +177,7 @@ namespace OLock
 
             // 全局异常兜底：任何未捕获异常都写入日志，避免静默崩溃无迹可查
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += (s, e) =>
-                LogError("App", $"Unhandled UI exception: {Describe(e.Exception)}");
+            Application.ThreadException += (s, e) => HandleUnhandledUiException(e.Exception);
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
                 LogError("App", $"Unhandled exception: {Describe(e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString()))}");
 
@@ -159,12 +188,12 @@ namespace OLock
 
             // 单实例保护：已有实例在运行则发信号唤起其「连接测试」窗口并退出
             using EventWaitHandle showTestEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\OLock_ShowTestWindow");
-            bool isUpdatedRestart = Array.Exists(args, a => string.Equals(a, "--updated", StringComparison.OrdinalIgnoreCase));
+            StartupLaunchOptions launchOptions = ParseStartupArgs(args);
             using Mutex singleInstance = new Mutex(false, @"Local\OLock_SingleInstance");
             singleInstanceMutex = singleInstance;
             try
             {
-                ownsSingleInstanceMutex = singleInstance.WaitOne(isUpdatedRestart ? TimeSpan.FromSeconds(10) : TimeSpan.Zero);
+                ownsSingleInstanceMutex = singleInstance.WaitOne(launchOptions.ShouldWaitForSingleInstance ? TimeSpan.FromSeconds(10) : TimeSpan.Zero);
             }
             catch (AbandonedMutexException)
             {
@@ -172,7 +201,7 @@ namespace OLock
             }
             if (!ownsSingleInstanceMutex)
             {
-                if (!isUpdatedRestart) showTestEvent.Set();
+                if (!launchOptions.ShouldWaitForSingleInstance) showTestEvent.Set();
                 return;
             }
 
@@ -193,8 +222,10 @@ namespace OLock
             // 清理超过保留期的日志
             CleanupExpiredEntries();
             UpdateService.CleanupUpdateLeftovers();
-            if (isUpdatedRestart)
+            if (launchOptions.IsUpdatedRestart)
                 LogInfo("Update", $"Restarted into updated version v{AppVersion}");
+            else if (launchOptions.IsRuntimeRestart)
+                LogInfo("App", $"Restarted onto refreshed .NET runtime ({Environment.Version})");
 
             LogInfo("App", $"{APP_NAME} v{Application.ProductVersion} started, process: {config.AppProcessName}, language: {currentLang}");
             LogInfo("App", $"Settings loaded - AutoSleep: {autoSleep}, AutoScreenOff: {autoScreenOff}");
@@ -235,12 +266,12 @@ namespace OLock
                 -1,
                 executeOnlyOnce: false);
 
-            if (Array.Exists(args, a => string.Equals(a, "--test", StringComparison.OrdinalIgnoreCase)))
+            if (launchOptions.OpenTestWindow)
             {
                 uiContext.Post(_ => ConnectionTestForm.ShowTestWindow(), null);
             }
 
-            if (config.CheckUpdatesOnStartup)
+            if (config.CheckUpdatesOnStartup && !launchOptions.ShouldSkipStartupUpdateCheck)
             {
                 _ = CheckUpdatesOnStartupAsync(uiContext);
             }
@@ -267,9 +298,95 @@ namespace OLock
             {
                 LogInfo("Power", "System resumed (S3 Resume) -> resetting monitor");
                 if (mainUiContext != null && SynchronizationContext.Current != mainUiContext)
-                    mainUiContext.Post(_ => StartWaitingForApp(), null);
+                    mainUiContext.Post(_ => HandlePowerResume(), null);
                 else
-                    StartWaitingForApp();
+                    HandlePowerResume();
+            }
+        }
+
+        private static void HandlePowerResume()
+        {
+            if (IsShuttingDown)
+                return;
+            StartWaitingForApp();
+            TryRestartForRuntimeRefresh("S3 Resume");
+        }
+
+        // 共享框架健康探测：Lite (框架依赖) 长驻期间若 Windows 更新把已绑定的 .NET 8 补丁目录卸载，
+        // 已加载到内存的程序集仍可运行，但延迟加载的 FileVersionInfo / Encoding.CodePages / ZipFile 等会抛 FileNotFoundException。
+        // Full (自包含单文件) 的 Assembly.Location 为空字符串，不受共享框架升级影响，视为健康。
+        internal static bool IsSharedRuntimeHealthy()
+        {
+#pragma warning disable IL3000 // 自包含单文件下 Assembly.Location 为空正是区分 Full 与共享框架 Lite 的依据
+            return IsSharedRuntimeHealthy(typeof(object).Assembly.Location, typeof(Form).Assembly.Location);
+#pragma warning restore IL3000
+        }
+
+        internal static bool IsSharedRuntimeHealthy(
+            string? coreAssemblyLocation,
+            string? desktopAssemblyLocation,
+            Func<string, bool>? fileExists = null)
+        {
+            var exists = fileExists ?? File.Exists;
+            return IsFrameworkDepsPresent(coreAssemblyLocation, "Microsoft.NETCore.App.deps.json", exists)
+                && IsFrameworkDepsPresent(desktopAssemblyLocation, "Microsoft.WindowsDesktop.App.deps.json", exists);
+        }
+
+        private static bool IsFrameworkDepsPresent(string? assemblyLocation, string depsFileName, Func<string, bool> fileExists)
+        {
+            if (string.IsNullOrWhiteSpace(assemblyLocation))
+                return true;
+
+            string? dir = Path.GetDirectoryName(assemblyLocation);
+            if (string.IsNullOrWhiteSpace(dir))
+                return true;
+
+            try
+            {
+                return fileExists(Path.Combine(dir, depsFileName));
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        internal static bool ContainsFileNotFoundException(Exception? ex)
+        {
+            if (ex == null)
+                return false;
+
+            var pending = new Queue<Exception>();
+            pending.Enqueue(ex);
+            int visited = 0;
+            while (pending.Count > 0 && visited++ < 32)
+            {
+                var current = pending.Dequeue();
+                if (current is FileNotFoundException)
+                    return true;
+
+                if (current is AggregateException agg)
+                {
+                    foreach (var inner in agg.InnerExceptions)
+                    {
+                        if (inner != null)
+                            pending.Enqueue(inner);
+                    }
+                }
+                else if (current.InnerException != null)
+                {
+                    pending.Enqueue(current.InnerException);
+                }
+            }
+            return false;
+        }
+
+        internal static void HandleUnhandledUiException(Exception ex)
+        {
+            LogError("App", $"Unhandled UI exception: {Describe(ex)}");
+            if (ContainsFileNotFoundException(ex))
+            {
+                TryRestartForRuntimeRefresh($"unhandled UI {ex.GetType().Name}");
             }
         }
 
@@ -484,27 +601,65 @@ namespace OLock
             ScheduleForcedExitWatchdog();
         };
 
-        internal static void RestartIntoUpdatedExecutable(string exePath)
+        private static void LaunchAndProbeReplacementProcess(string exePath, string arguments, string processLabel)
         {
-            LogInfo("Update", $"Restarting into updated executable: {exePath}");
-            // 先拉起新进程（--updated 最多等待 10s 接管单实例锁），短时探测 400ms 排除缺运行时/单文件解包失败/被杀软强杀导致的早退，
-            // 确认稳定存活后再销毁旧进程托盘与监控，避免新版启动失败时旧进程变成无托盘孤儿
+            // 先拉起新进程（--updated / --runtime-restart 最多等待 10s 接管单实例锁），短时探测 400ms 排除缺运行时/单文件解包失败/被杀软强杀导致的早退，
+            // 确认稳定存活后再销毁旧进程托盘与监控，避免新实例启动失败时旧进程变成无托盘孤儿
             using var started = processStarter(new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = "--updated",
+                Arguments = arguments,
                 WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                 UseShellExecute = false
             });
             if (started == null)
-                throw new InvalidOperationException($"Failed to start updated executable: {exePath}");
+                throw new InvalidOperationException($"Failed to start {processLabel}: {exePath}");
 
             if (updatedProcessStabilityProbeMs > 0 && started.WaitForExit(updatedProcessStabilityProbeMs))
-                throw new InvalidOperationException($"Updated executable exited immediately with exit code {started.ExitCode}.");
+                throw new InvalidOperationException($"{processLabel} exited immediately with exit code {started.ExitCode}.");
+        }
 
+        internal static void RestartIntoUpdatedExecutable(string exePath)
+        {
+            LogInfo("Update", $"Restarting into updated executable: {exePath}");
+            LaunchAndProbeReplacementProcess(exePath, UpdatedRestartArg, "Updated executable");
             ShutdownForExit();
             ReleaseSingleInstanceMutex();
             exitForUpdateAction();
+        }
+
+        internal static bool TryRestartForRuntimeRefresh(string reason)
+        {
+            if (IsShuttingDown || DrillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+                return false;
+
+            if (sharedRuntimeHealthProbe())
+                return false;
+
+            if (Interlocked.CompareExchange(ref runtimeRestartAttempted, 1, 0) != 0)
+                return false;
+
+            try
+            {
+                string? exePath = currentExecutablePathProvider();
+                if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+                {
+                    LogError("App", $"Shared .NET runtime files missing ({reason}), but current executable path is unavailable for self-restart");
+                    return false;
+                }
+
+                LogInfo("App", $"Shared .NET runtime files missing ({reason}), restarting onto current runtime: {exePath}");
+                LaunchAndProbeReplacementProcess(exePath, RuntimeRestartArg, "Runtime-refreshed executable");
+                ShutdownForExit();
+                ReleaseSingleInstanceMutex();
+                exitForUpdateAction();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogError("App", $"Failed to self-restart for runtime refresh ({reason}): {Describe(ex)}");
+                return false;
+            }
         }
 
         internal static void ExitForExternalUpdater()

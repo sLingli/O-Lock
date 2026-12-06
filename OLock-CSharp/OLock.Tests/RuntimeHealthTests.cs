@@ -1,0 +1,507 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using OLock;
+
+namespace OLock.Tests
+{
+    // 共享运行时健康探测、--runtime-restart 启动参数与 S3 唤醒/ThreadException 自重启护栏测试
+    [Collection("GlobalState")]
+    public class RuntimeHealthTests
+    {
+        [Fact]
+        public void IsSharedRuntimeHealthy_ChecksBothNetCoreAndWindowsDesktopDepsJson()
+        {
+            string coreDll = @"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.34\System.Private.CoreLib.dll";
+            string desktopDll = @"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App\8.0.34\System.Windows.Forms.dll";
+            string coreDeps = @"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.34\Microsoft.NETCore.App.deps.json";
+            string desktopDeps = @"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App\8.0.34\Microsoft.WindowsDesktop.App.deps.json";
+
+            // 两者均存在 -> 健康
+            Assert.True(Program.IsSharedRuntimeHealthy(
+                coreDll,
+                desktopDll,
+                p => string.Equals(p, coreDeps, StringComparison.OrdinalIgnoreCase)
+                  || string.Equals(p, desktopDeps, StringComparison.OrdinalIgnoreCase)));
+
+            // 缺失 NETCore.App deps.json -> 不健康
+            Assert.False(Program.IsSharedRuntimeHealthy(
+                coreDll,
+                desktopDll,
+                p => string.Equals(p, desktopDeps, StringComparison.OrdinalIgnoreCase)));
+
+            // 缺失 WindowsDesktop.App deps.json -> 不健康
+            Assert.False(Program.IsSharedRuntimeHealthy(
+                coreDll,
+                desktopDll,
+                p => string.Equals(p, coreDeps, StringComparison.OrdinalIgnoreCase)));
+
+            // Full 自包含单文件：Assembly.Location 为空 -> 视为健康且不触碰文件系统
+            int existsCalls = 0;
+            Assert.True(Program.IsSharedRuntimeHealthy(
+                string.Empty,
+                string.Empty,
+                _ => { existsCalls++; return false; }));
+            Assert.Equal(0, existsCalls);
+
+            // 混合边界：一侧为空、一侧缺失 -> 仍能捕获缺失侧
+            Assert.False(Program.IsSharedRuntimeHealthy(
+                string.Empty,
+                desktopDll,
+                _ => false));
+
+            // 当前真实测试宿主运行时应判定为健康
+            Assert.True(Program.IsSharedRuntimeHealthy());
+        }
+
+        [Fact]
+        public void ParseStartupArgs_ClassifiesRuntimeRestartUpdatedAndTestFlags()
+        {
+            var runtimeRestart = Program.ParseStartupArgs(new[] { "--RUNTIME-RESTART" });
+            Assert.True(runtimeRestart.IsRuntimeRestart);
+            Assert.False(runtimeRestart.IsUpdatedRestart);
+            Assert.False(runtimeRestart.OpenTestWindow);
+            Assert.True(runtimeRestart.ShouldWaitForSingleInstance);
+            Assert.True(runtimeRestart.ShouldSkipStartupUpdateCheck);
+
+            var updatedRestart = Program.ParseStartupArgs(new[] { "--updated" });
+            Assert.True(updatedRestart.IsUpdatedRestart);
+            Assert.False(updatedRestart.IsRuntimeRestart);
+            Assert.True(updatedRestart.ShouldWaitForSingleInstance);
+            Assert.False(updatedRestart.ShouldSkipStartupUpdateCheck);
+
+            var testLaunch = Program.ParseStartupArgs(new[] { "--test" });
+            Assert.True(testLaunch.OpenTestWindow);
+            Assert.False(testLaunch.ShouldWaitForSingleInstance);
+            Assert.False(testLaunch.ShouldSkipStartupUpdateCheck);
+
+            var empty = Program.ParseStartupArgs(Array.Empty<string>());
+            Assert.False(empty.IsUpdatedRestart);
+            Assert.False(empty.IsRuntimeRestart);
+            Assert.False(empty.OpenTestWindow);
+            Assert.False(empty.ShouldWaitForSingleInstance);
+            Assert.False(empty.ShouldSkipStartupUpdateCheck);
+        }
+
+        [Fact]
+        public void ContainsFileNotFoundException_DetectsDirectWrappedAndAggregate()
+        {
+            Assert.False(Program.ContainsFileNotFoundException(null));
+            Assert.False(Program.ContainsFileNotFoundException(new InvalidOperationException("other")));
+            Assert.True(Program.ContainsFileNotFoundException(new FileNotFoundException("missing", "System.Diagnostics.FileVersionInfo")));
+            Assert.True(Program.ContainsFileNotFoundException(
+                new TargetInvocationException(new FileNotFoundException("missing", "System.Text.Encoding.CodePages"))));
+            Assert.True(Program.ContainsFileNotFoundException(
+                new AggregateException(new InvalidOperationException("a"), new FileNotFoundException("missing"))));
+        }
+
+        [Fact]
+        public void OnPowerModeChanged_WhenSharedRuntimeMissing_RestartsWithRuntimeRestartArgAndLogsUnderApp()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_runtime_resume_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_fake_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevTimer = Program.monitorTimer;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            using var testTimer = new System.Windows.Forms.Timer();
+            int? spawnedPid = null;
+            ProcessStartInfo? capturedStartInfo = null;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitor.ForceOnlineForDrill();
+                Program.monitorTimer = testTimer;
+                testTimer.Start();
+                TrayUI.InitTrayIcon();
+
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 80;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    capturedStartInfo = psi;
+                    var proc = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/D /C ping 127.0.0.1 -n 6 >nul",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    spawnedPid = proc?.Id;
+                    return proc;
+                };
+
+                Program.OnPowerModeChanged(null!, new PowerModeChangedEventArgs(PowerModes.Resume));
+
+                Assert.True(Program.monitor.IsWaitingForApp);
+                Assert.NotNull(capturedStartInfo);
+                Assert.Equal(fakeExe, capturedStartInfo!.FileName);
+                Assert.Equal(Program.RuntimeRestartArg, capturedStartInfo.Arguments);
+                Assert.True(Program.IsShuttingDown);
+                Assert.Equal(1, exitCalls);
+                Assert.Null(TrayUI.TrayIconForTest);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("[App]") && l.Contains("restarting onto current runtime"));
+                Assert.DoesNotContain(lines, l => l.Contains("[Update]"));
+            }
+            finally
+            {
+                KillProcessIfAlive(spawnedPid);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                TrayUI.DisposeTrayIcon();
+                testTimer.Stop();
+                Program.monitorTimer = prevTimer;
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void OnPowerModeChanged_WhenSharedRuntimeHealthy_DoesNotRestart()
+        {
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevStarter = Program.processStarter;
+            int starterCalls = 0;
+
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitor.ForceOnlineForDrill();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Program.processStarter = _ => { starterCalls++; return null; };
+
+                Program.OnPowerModeChanged(null!, new PowerModeChangedEventArgs(PowerModes.Resume));
+
+                Assert.True(Program.monitor.IsWaitingForApp);
+                Assert.Equal(0, starterCalls);
+                Assert.False(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.processStarter = prevStarter;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+            }
+        }
+
+        [Fact]
+        public async Task TryRestartForRuntimeRefresh_RespectsAllGuardsWithoutConsumingOneShotToken()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_rt_guards_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string fakeExe = Path.Combine(tempDir, "OLock.exe");
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevTimer = Program.monitorTimer;
+            var prevExecutor = Program.lockExecutor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            using var testTimer = new System.Windows.Forms.Timer();
+            FileStream? avLockStream = null;
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                byte[] originalPe = new byte[60 * 1024];
+                originalPe[0] = 0x4D;
+                originalPe[1] = 0x5A;
+                await File.WriteAllBytesAsync(fakeExe, originalPe);
+
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitorTimer = testTimer;
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                // 护栏 1: DrillActive
+                Program.StartDrill();
+                Assert.False(Program.TryRestartForRuntimeRefresh("guard-drill"));
+                Assert.Equal(0, starterCalls);
+                Program.EndDrill(waitReconnect: false);
+
+                // 护栏 2: UpdateForm.IsApplyingUpdate
+                UpdateForm.NotifyApplyStateChanged(true);
+                try
+                {
+                    Assert.False(Program.TryRestartForRuntimeRefresh("guard-applying"));
+                    Assert.Equal(0, starterCalls);
+                }
+                finally
+                {
+                    UpdateForm.NotifyApplyStateChanged(false);
+                }
+
+                // 护栏 3: IsShuttingDown
+                Program.ShutdownForExit();
+                Assert.False(Program.TryRestartForRuntimeRefresh("guard-shutting-down"));
+                Assert.Equal(0, starterCalls);
+                Program.ResetShutdownStateForTest();
+                Program.monitorTimer = testTimer;
+
+                // 护栏 4: UpdateService.PendingManualRecovery (经真实回滚失败置位)
+                string staging = Path.Combine(tempDir, ".olock_update_guard");
+                Directory.CreateDirectory(staging);
+                string zipPath = Path.Combine(staging, "O-Lock-Lite.zip");
+                using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+                {
+                    var entry = archive.CreateEntry("OLock.exe");
+                    using var s = entry.Open();
+                    s.Write(originalPe, 0, originalPe.Length);
+                }
+                Program.processStarter = psi =>
+                {
+                    avLockStream = new FileStream(psi.FileName, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    throw new System.ComponentModel.Win32Exception("Locked by AV");
+                };
+                await Assert.ThrowsAsync<IOException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zipPath, fakeExe, staging));
+                Assert.True(UpdateService.PendingManualRecovery);
+                avLockStream?.Dispose();
+                avLockStream = null;
+
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+                Assert.False(Program.TryRestartForRuntimeRefresh("guard-manual-recovery"));
+                Assert.Equal(0, starterCalls);
+
+                // 清除所有瞬态护栏后，单次重试配额尚未被消耗，本次应正常执行自重启
+                UpdateService.ResetRecoveryStateForTest();
+                Assert.True(Program.TryRestartForRuntimeRefresh("guards-cleared"));
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+            }
+            finally
+            {
+                avLockStream?.Dispose();
+                if (Program.DrillActive) Program.EndDrill(waitReconnect: false);
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                testTimer.Stop();
+                Program.monitorTimer = prevTimer;
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Program.lockExecutor = prevExecutor;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void TryRestartForRuntimeRefresh_WhenChildExitsImmediately_PreservesProcessAndEnforcesOncePerProcessGuard()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_rt_fail_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_rt_fail_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevTimer = Program.monitorTimer;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            using var testTimer = new System.Windows.Forms.Timer();
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitorTimer = testTimer;
+                testTimer.Start();
+                TrayUI.InitTrayIcon();
+
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 2000;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ =>
+                {
+                    starterCalls++;
+                    return Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/D /C exit 1",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                };
+
+                // 首次尝试：子进程探测期内立即退出 -> 返回 false，保留托盘与监控
+                Assert.False(Program.TryRestartForRuntimeRefresh("immediate-crash"));
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.True(testTimer.Enabled);
+                Assert.NotNull(TrayUI.TrayIconForTest);
+                Assert.True(TrayUI.TrayIconForTest!.Visible);
+
+                // 二次尝试：受单进程仅尝试一次护栏保护，绝不重复拉起进程避免循环重启
+                Assert.False(Program.TryRestartForRuntimeRefresh("second-attempt"));
+                Assert.Equal(1, starterCalls);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("[App]") && l.Contains("exited immediately"));
+            }
+            finally
+            {
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                TrayUI.DisposeTrayIcon();
+                testTimer.Stop();
+                Program.monitorTimer = prevTimer;
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void HandleUnhandledUiException_RestartsOnlyWhenFileNotFoundCoincidesWithMissingRuntime()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_ui_ex_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_ui_ex_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+            string? capturedArgs = null;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    starterCalls++;
+                    capturedArgs = psi.Arguments;
+                    return Process.GetCurrentProcess();
+                };
+
+                // 情况 1: 运行时健康 + FileNotFoundException -> 仅写日志不重启
+                Program.sharedRuntimeHealthProbe = () => true;
+                Program.HandleUnhandledUiException(new FileNotFoundException("ordinary missing file"));
+                Assert.Equal(0, starterCalls);
+                Assert.False(Program.IsShuttingDown);
+
+                // 情况 2: 运行时缺失 + 非 FileNotFoundException -> 仅写日志不重启
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.HandleUnhandledUiException(new InvalidOperationException("unrelated UI error"));
+                Assert.Equal(0, starterCalls);
+                Assert.False(Program.IsShuttingDown);
+
+                // 情况 3: 运行时缺失 + FileNotFoundException（即便被包装）-> 触发 --runtime-restart
+                Program.HandleUnhandledUiException(new TargetInvocationException(
+                    new FileNotFoundException("Could not load file or assembly", "System.Diagnostics.FileVersionInfo")));
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.Equal(Program.RuntimeRestartArg, capturedArgs);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        private static void KillProcessIfAlive(int? pid)
+        {
+            if (!pid.HasValue) return;
+            try
+            {
+                using var proc = Process.GetProcessById(pid.Value);
+                if (!proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+        }
+    }
+}
