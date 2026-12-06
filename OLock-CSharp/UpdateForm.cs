@@ -433,6 +433,10 @@ namespace OLock
                     statusLabel.Text = Tr("update_apply_failed", ex.Message);
                     ResetButtonsAfterDownload(canRetryInstall: !UpdateService.PendingManualRecovery);
                 }
+                if (ContainsFileNotFoundException(ex))
+                {
+                    ScheduleRuntimeRefreshRestart($"update {ex.GetType().Name}");
+                }
             }
         }
 

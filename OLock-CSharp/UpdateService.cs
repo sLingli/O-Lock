@@ -367,6 +367,8 @@ namespace OLock
             catch (Exception ex)
             {
                 LogError("Update", $"Update check exception: {Describe(ex)}");
+                if (ContainsFileNotFoundException(ex))
+                    ScheduleRuntimeRefreshRestart($"update check {ex.GetType().Name}", allowDirectFallbackWhenNoUiContext: false);
                 return new UpdateCheckResult
                 {
                     Status = UpdateCheckStatus.Failed,

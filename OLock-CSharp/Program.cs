@@ -309,7 +309,7 @@ namespace OLock
             if (IsShuttingDown)
                 return;
             StartWaitingForApp();
-            TryRestartForRuntimeRefresh("S3 Resume");
+            ScheduleRuntimeRefreshRestart("S3 Resume");
         }
 
         // 共享框架健康探测：Lite (框架依赖) 长驻期间若 Windows 更新把已绑定的 .NET 8 补丁目录卸载，
@@ -381,12 +381,39 @@ namespace OLock
             return false;
         }
 
+        internal static void ScheduleRuntimeRefreshRestart(string reason, bool allowDirectFallbackWhenNoUiContext = true)
+        {
+            if (IsShuttingDown || DrillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+                return;
+
+            if (sharedRuntimeHealthProbe())
+                return;
+
+            var uiCtx = mainUiContext;
+            if (uiCtx != null)
+            {
+                try
+                {
+                    uiCtx.Post(_ => TryRestartForRuntimeRefresh(reason), null);
+                    return;
+                }
+                catch
+                {
+                    if (!allowDirectFallbackWhenNoUiContext)
+                        return;
+                }
+            }
+
+            if (allowDirectFallbackWhenNoUiContext)
+                TryRestartForRuntimeRefresh(reason);
+        }
+
         internal static void HandleUnhandledUiException(Exception ex)
         {
             LogError("App", $"Unhandled UI exception: {Describe(ex)}");
             if (ContainsFileNotFoundException(ex))
             {
-                TryRestartForRuntimeRefresh($"unhandled UI {ex.GetType().Name}");
+                ScheduleRuntimeRefreshRestart($"unhandled UI {ex.GetType().Name}");
             }
         }
 
@@ -605,11 +632,14 @@ namespace OLock
         {
             // 先拉起新进程（--updated / --runtime-restart 最多等待 10s 接管单实例锁），短时探测 400ms 排除缺运行时/单文件解包失败/被杀软强杀导致的早退，
             // 确认稳定存活后再销毁旧进程托盘与监控，避免新实例启动失败时旧进程变成无托盘孤儿
+            string? workingDir = Path.GetDirectoryName(exePath);
+            if (string.IsNullOrWhiteSpace(workingDir))
+                workingDir = AppContext.BaseDirectory;
             using var started = processStarter(new ProcessStartInfo
             {
                 FileName = exePath,
                 Arguments = arguments,
-                WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
+                WorkingDirectory = workingDir,
                 UseShellExecute = false
             });
             if (started == null)

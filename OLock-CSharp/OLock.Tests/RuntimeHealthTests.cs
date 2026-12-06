@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -489,6 +491,266 @@ namespace OLock.Tests
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void HandleUnhandledUiException_InsideTrayMenuClick_DefersRestartUntilClickStackUnwinds()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_ui_defer_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_ui_defer_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            var deferredCtx = new DeferredSyncContext();
+            int starterCalls = 0;
+            int exitCalls = 0;
+            bool menuAliveAfterHandler = false;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                SynchronizationContext.SetSynchronizationContext(deferredCtx);
+                Program.SetMainUiContextForTest(deferredCtx);
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                TrayUI.InitTrayIcon();
+
+                var menu = TrayUI.TrayIconForTest!.ContextMenuStrip!;
+                var syntheticItem = new ToolStripMenuItem("Trigger");
+                syntheticItem.Click += (_, _) =>
+                {
+                    // 模拟 ContextMenuStrip 点击回调中抛出 FileNotFoundException 被 Application.ThreadException 同步接管
+                    Program.HandleUnhandledUiException(new FileNotFoundException("missing", "System.Diagnostics.FileVersionInfo"));
+                    menuAliveAfterHandler = !menu.IsDisposed;
+                };
+                menu.Items.Add(syntheticItem);
+
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                syntheticItem.PerformClick();
+
+                // 点击事件栈退出前，严禁同步销毁正在派发消息的 ContextMenuStrip 或阻塞 400ms
+                Assert.True(menuAliveAfterHandler);
+                Assert.False(menu.IsDisposed);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                // 消息循环下一拍消费投递回调后，正常执行热重启与资源销毁
+                deferredCtx.FlushAll();
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+                Assert.True(menu.IsDisposed);
+                Assert.Null(TrayUI.TrayIconForTest);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                TrayUI.DisposeTrayIcon();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void OnPowerModeChanged_OnUiThreadWithMainUiContext_ResetsMonitorImmediatelyAndDefersRestart()
+        {
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_resume_defer_{Guid.NewGuid():N}.exe");
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            var deferredCtx = new DeferredSyncContext();
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                // 模拟 WM_POWERBROADCAST 在 UI 线程触发（SynchronizationContext.Current == mainUiContext）
+                SynchronizationContext.SetSynchronizationContext(deferredCtx);
+                Program.SetMainUiContextForTest(deferredCtx);
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitor.ForceOnlineForDrill();
+
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                Program.OnPowerModeChanged(null!, new PowerModeChangedEventArgs(PowerModes.Resume));
+
+                // 监控状态必须同步复位，但热重启（含 400ms 探测与 Application.Exit）推迟到下一拍，避免阻塞 WM_POWERBROADCAST
+                Assert.True(Program.monitor.IsWaitingForApp);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                deferredCtx.FlushAll();
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_WhenInstallThrowsZipFileNotFoundOnBrokenRuntime_SchedulesRuntimeRestart()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_upd_zip_fnf_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_upd_zip_fnf_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            var deferredCtx = new DeferredSyncContext();
+            int starterCalls = 0;
+            int exitCalls = 0;
+            string? capturedArgs = null;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                SynchronizationContext.SetSynchronizationContext(deferredCtx);
+                Program.SetMainUiContextForTest(deferredCtx);
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    starterCalls++;
+                    capturedArgs = psi.Arguments;
+                    return Process.GetCurrentProcess();
+                };
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                using var window = new UpdateWindow(release, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                window.Show();
+                window.RenderCheckResultForTest(release);
+                window.installExecutorForTest = (_, _, _, _) =>
+                    Task.FromException(new FileNotFoundException(
+                        "Could not load file or assembly",
+                        "System.IO.Compression.ZipFile, Version=8.0.0.0"));
+
+                Task installTask = window.RunInstallForTestAsync();
+                deferredCtx.FlushAll();
+                Assert.True(installTask.IsCompletedSuccessfully);
+
+                // StartDownloadAndInstallAsync 的 catch 已清掉 IsApplyingUpdate 并投递 --runtime-restart
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.Equal(Program.RuntimeRestartArg, capturedArgs);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        private sealed class DeferredSyncContext : SynchronizationContext
+        {
+            private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();
+            public int PendingCount => queue.Count;
+
+            public override void Post(SendOrPostCallback d, object? state)
+                => queue.Enqueue((d, state));
+
+            public void FlushAll()
+            {
+                while (queue.Count > 0)
+                {
+                    var item = queue.Dequeue();
+                    item.Callback(item.State);
+                }
             }
         }
 
