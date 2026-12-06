@@ -293,5 +293,142 @@ namespace OLock.Tests
                 Program.sharedRuntimeHealthProbe = prevHealth;
             }
         }
+
+        [Fact]
+        public void ShowLogViewer_PlainTextBoxFallback_HandlesLargeLogAndSearchFilterWithoutTruncation()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_large_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+
+                // 构造约 420KB 日志（高于 TextBox 默认 32KB/64KB 上限，低于 Logging.Write 的 500KB 轮转阈值）
+                var lines = new List<string>(3700);
+                for (int i = 0; i < 3600; i++)
+                    lines.Add($"[2026-12-06 15:00:00] INFO: [Monitor] Padding entry #{i:D4} " + new string('A', 64));
+                lines.Add("[2026-12-06 15:41:09] ERROR: [App] Tail sentinel marker beyond 400KB");
+                File.WriteAllLines(tempLog, lines);
+                long fileLen = new FileInfo(tempLog).Length;
+                Assert.InRange(fileLen, 400 * 1024, 495 * 1024);
+
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var plainBox = viewer.Controls.OfType<TextBox>().Single();
+
+                // 超过 400KB 日志不得被默认 32KB/64KB 上限截断，首行与尾部 ERROR 均须完整可见
+                Assert.True(plainBox.Text.Length > 400 * 1024);
+                Assert.Contains("Padding entry #0000", plainBox.Text);
+                Assert.Contains("Tail sentinel marker beyond 400KB", plainBox.Text);
+
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var levelCombo = toolPanel.Controls.OfType<ComboBox>().Single();
+                var searchBox = toolPanel.Controls.OfType<TextBox>().Single();
+                var clearBtn = toolPanel.Controls.OfType<Button>().Last();
+
+                // 模拟快速连续输入搜索与级别切换
+                searchBox.Text = "Tail";
+                searchBox.Text = "Tail sentinel";
+                Assert.Contains("Tail sentinel marker beyond 400KB", plainBox.Text);
+                Assert.DoesNotContain("Padding entry #0000", plainBox.Text);
+
+                searchBox.Text = "";
+                levelCombo.SelectedIndex = 2; // 仅 ERROR
+                Assert.Contains("Tail sentinel marker beyond 400KB", plainBox.Text);
+                Assert.DoesNotContain("Padding entry #0000", plainBox.Text);
+
+                // 清空按钮可清空磁盘并刷新显示
+                levelCombo.SelectedIndex = 0;
+                clearBtn.PerformClick();
+                Assert.Equal(0, new FileInfo(tempLog).Length);
+                Assert.DoesNotContain("Tail sentinel marker beyond 400KB", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenShowAndDisposeThrowOnRichTextBox_StillDisposesFontAndLatchesFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_show_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            int rtbCalls = 0;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.logViewerFormFactory = _ => new FailingShowForm();
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    return new FailingDisposeRichTextBox();
+                };
+                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Show-throw recovery" });
+
+                // 首次打开：构造成功但在 Show() 显示及后续 Dispose() 时均抛 FileNotFoundException
+                Assert.Throws<FileNotFoundException>(() =>
+                    Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0));
+
+                // 即使 form.Dispose() 中途抛错导致 Disposed 事件未触发，logFont 也必须被释放，activeLogViewer 清零，且降级标志已锁定
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+
+                // 恢复默认窗口工厂后再次打开：跳过 RichTextBox，直接以普通 TextBox 成功显示日志
+                Logging.logViewerFormFactory = activate => new Form { ShowInTaskbar = false, Opacity = 0 };
+                using Form recovered = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Equal(1, rtbCalls);
+                var plainBox = recovered.Controls.OfType<TextBox>().Single();
+                Assert.Contains("Show-throw recovery", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        private sealed class FailingShowForm : Form
+        {
+            protected override bool ShowWithoutActivation => true;
+
+            protected override void SetVisibleCore(bool value)
+            {
+                if (value)
+                    throw new FileNotFoundException("Simulated show missing assembly", "System.Diagnostics.FileVersionInfo");
+                base.SetVisibleCore(value);
+            }
+        }
+
+        private sealed class FailingDisposeRichTextBox : RichTextBox
+        {
+            private bool failNextDispose = true;
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && failNextDispose)
+                {
+                    failNextDispose = false;
+                    throw new FileNotFoundException("Simulated close missing assembly", "System.Text.Encoding.CodePages");
+                }
+                base.Dispose(disposing);
+            }
+        }
     }
 }

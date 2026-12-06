@@ -33,6 +33,7 @@ namespace OLock
         private static bool richTextBoxUnavailable;
 
         // 测试注入钩子：默认直连真实 WinForms 控件与字体构造
+        internal static Func<bool, Form> logViewerFormFactory = activate => new LogViewerForm(activate);
         internal static Func<Font> logFontFactory = () => new Font("Consolas", 9f);
         internal static Func<RichTextBox> richTextBoxFactory = () => new RichTextBox();
         internal static Func<TextBox> plainTextBoxFactory = () => new TextBox();
@@ -49,6 +50,7 @@ namespace OLock
                 try { viewer.Dispose(); } catch { }
             }
             richTextBoxUnavailable = false;
+            logViewerFormFactory = activate => new LogViewerForm(activate);
             logFontFactory = () => new Font("Consolas", 9f);
             richTextBoxFactory = () => new RichTextBox();
             plainTextBoxFactory = () => new TextBox();
@@ -252,23 +254,31 @@ namespace OLock
 
             Form? form = null;
             FlowLayoutPanel? unownedToolPanel = null;
-            Font? unownedFont = null;
+            Font? createdFont = null;
+            bool fontDisposed = false;
+            RichTextBox? richLogBox = null;
             TextBoxBase? unownedLogBox = null;
+
+            void DisposeFontOnce()
+            {
+                if (fontDisposed || createdFont == null)
+                    return;
+                fontDisposed = true;
+                try { createdFont.Dispose(); } catch { }
+            }
 
             try
             {
-                form = new LogViewerForm(activateOnShow)
-                {
-                    Text = $"{APP_NAME} Log",
-                    Width = 780,
-                    Height = 560,
-                    StartPosition = FormStartPosition.CenterScreen,
-                    MinimizeBox = false,
-                    MaximizeBox = false,
-                    FormBorderStyle = FormBorderStyle.FixedDialog,
-                    ShowInTaskbar = showInTaskbar,
-                    Opacity = opacity
-                };
+                form = logViewerFormFactory(activateOnShow);
+                form.Text = $"{APP_NAME} Log";
+                form.Width = 780;
+                form.Height = 560;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MinimizeBox = false;
+                form.MaximizeBox = false;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.ShowInTaskbar = showInTaskbar;
+                form.Opacity = opacity;
 
                 // 工具条：搜索 + 级别过滤 + 操作按钮
                 var toolPanel = new FlowLayoutPanel
@@ -293,9 +303,8 @@ namespace OLock
                 toolPanel.Controls.AddRange(new Control[] { searchBox, levelCombo, refreshBtn, copyBtn, clearBtn });
 
                 var logFont = logFontFactory();
-                unownedFont = logFont;
+                createdFont = logFont;
 
-                RichTextBox? richLogBox = null;
                 TextBoxBase? createdLogBox = null;
 
                 if (!richTextBoxUnavailable && !sharedRuntimeHealthProbe())
@@ -414,15 +423,26 @@ namespace OLock
                     catch (Exception ex)
                     {
                         string errLine = $"Error: {ex.Message}";
-                        if (richLogBox != null)
-                            AppendRichLine(richLogBox, errLine);
-                        else
-                            viewerBox.Text = errLine;
+                        currentFilteredText = errLine;
+                        try
+                        {
+                            if (richLogBox != null)
+                                AppendRichLine(richLogBox, errLine);
+                            else
+                                viewerBox.Text = errLine;
+                        }
+                        catch (Exception renderErr)
+                        {
+                            LogError("Log", $"Failed to render log viewer error line: {Describe(renderErr)}");
+                        }
                     }
                     finally
                     {
-                        SetRedraw(true);
-                        viewerBox.Invalidate();
+                        if (!viewerBox.IsDisposed)
+                        {
+                            SetRedraw(true);
+                            viewerBox.Invalidate();
+                        }
                     }
                 }
 
@@ -479,13 +499,11 @@ namespace OLock
                 unownedToolPanel = null;
 
                 Form ownedForm = form;
-                Font ownedFont = logFont;
-                unownedFont = null;
                 ownedForm.Disposed += (_, _) =>
                 {
                     if (ReferenceEquals(activeLogViewer, ownedForm))
                         activeLogViewer = null;
-                    ownedFont.Dispose();
+                    DisposeFontOnce();
                 };
 
                 activeLogViewer = ownedForm;
@@ -497,12 +515,14 @@ namespace OLock
             }
             catch
             {
+                if (richLogBox != null)
+                    richTextBoxUnavailable = true;
                 if (form != null && ReferenceEquals(activeLogViewer, form))
                     activeLogViewer = null;
                 try { unownedLogBox?.Dispose(); } catch { }
                 try { unownedToolPanel?.Dispose(); } catch { }
                 try { form?.Dispose(); } catch { }
-                try { unownedFont?.Dispose(); } catch { }
+                DisposeFontOnce();
                 throw;
             }
         }
