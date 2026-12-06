@@ -1,3 +1,10 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 using OLock;
 
 namespace OLock.Tests
@@ -100,6 +107,190 @@ namespace OLock.Tests
                 Logging.SwapLogFilePath(prevPath);
                 Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_EnforcesSingleInstanceAndDisposesFontOnDisposed()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_single_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                File.WriteAllLines(tempLog, new[]
+                {
+                    "[2026-12-06 15:41:09] INFO: [App] Hello viewer",
+                    "[2026-12-06 15:41:10] ERROR: [App] Sample error"
+                });
+
+                Form first = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Same(first, Logging.ActiveLogViewerForTest);
+                Assert.NotNull(capturedFont);
+
+                var rtb = first.Controls.OfType<RichTextBox>().SingleOrDefault();
+                Assert.NotNull(rtb);
+                Assert.Contains("Hello viewer", rtb!.Text);
+                Assert.Contains("Sample error", rtb.Text);
+
+                // 二次调用复用同一单实例窗口，且最小化时恢复正常态
+                first.WindowState = FormWindowState.Minimized;
+                Form second = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Same(first, second);
+                Assert.Equal(FormWindowState.Normal, first.WindowState);
+
+                // 直接 Dispose()（不走 FormClosed）也必须释放 logFont 并清空单实例句柄
+                first.Dispose();
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenRuntimeUnhealthy_SkipsRichTextBoxAndUsesFunctionalTextBoxFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_fallback_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            int rtbFactoryCalls = 0;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Logging.richTextBoxFactory = () => { rtbFactoryCalls++; return new RichTextBox(); };
+                File.WriteAllLines(tempLog, new[]
+                {
+                    "[2026-12-06 15:41:00] DEBUG: [Monitor] Debug line",
+                    "[2026-12-06 15:41:05] INFO: [Monitor] Info line alpha",
+                    "[2026-12-06 15:41:09] ERROR: [App] Error line beta"
+                });
+
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+
+                // 运行时不健康时根本不得触碰 RichTextBox 构造函数
+                Assert.Equal(0, rtbFactoryCalls);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.Empty(viewer.Controls.OfType<RichTextBox>());
+
+                var plainBox = viewer.Controls.OfType<TextBox>().Single();
+                Assert.True(plainBox.Multiline);
+                Assert.True(plainBox.ReadOnly);
+                Assert.False(plainBox.WordWrap);
+                Assert.Equal(ScrollBars.Both, plainBox.ScrollBars);
+                Assert.Equal(0, plainBox.MaxLength);
+                Assert.Contains("Debug line", plainBox.Text);
+                Assert.Contains("Info line alpha", plainBox.Text);
+                Assert.Contains("Error line beta", plainBox.Text);
+
+                // 验证降级模式下级别过滤与关键字搜索仍正常工作
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var levelCombo = toolPanel.Controls.OfType<ComboBox>().Single();
+                var searchBox = toolPanel.Controls.OfType<TextBox>().Single();
+
+                levelCombo.SelectedIndex = 2; // 仅 ERROR
+                Assert.DoesNotContain("Info line alpha", plainBox.Text);
+                Assert.Contains("Error line beta", plainBox.Text);
+
+                levelCombo.SelectedIndex = 0; // 全部
+                searchBox.Text = "alpha";
+                Assert.Contains("Info line alpha", plainBox.Text);
+                Assert.DoesNotContain("Error line beta", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenRichTextBoxThrows_LatchesUnavailableToPreventSecondClickCrash()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_latch_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            int rtbFactoryCalls = 0;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbFactoryCalls++;
+                    throw new FileNotFoundException("Could not load file or assembly", "System.Diagnostics.FileVersionInfo");
+                };
+                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Latch test" });
+
+                // 首次点击：RichTextBox 抛 FileNotFoundException -> 降级为 TextBox 并锁定标志
+                using (Form first = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0))
+                {
+                    Assert.Equal(1, rtbFactoryCalls);
+                    Assert.True(Logging.RichTextBoxUnavailableForTest);
+                    var plainBox = first.Controls.OfType<TextBox>().Single();
+                    Assert.Contains("Latch test", plainBox.Text);
+                }
+
+                // 关闭后二次点击：必须直走 TextBox，绝不再调用 RichTextBox 构造函数（避免命中 s_moduleHandle 缓存导致关窗崩在 Encoding.CodePages）
+                using (Form second = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0))
+                {
+                    Assert.Equal(1, rtbFactoryCalls);
+                    var plainBox = second.Controls.OfType<TextBox>().Single();
+                    Assert.Contains("Latch test", plainBox.Text);
+                }
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenConstructionThrows_DisposesFontAndLeavesNoActiveViewer()
+        {
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.plainTextBoxFactory = () => throw new InvalidOperationException("simulated control construction failure");
+
+                Assert.Throws<InvalidOperationException>(() =>
+                    Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0));
+
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
             }
         }
     }

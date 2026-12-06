@@ -29,6 +29,41 @@ namespace OLock
         private static readonly object logLock = new object();
         private static string? logFilePath;
         private static DateTime lastCleanupDate = DateTime.MinValue; // 上次日志清理的日期
+        private static Form? activeLogViewer;
+        private static bool richTextBoxUnavailable;
+
+        // 测试注入钩子：默认直连真实 WinForms 控件与字体构造
+        internal static Func<Font> logFontFactory = () => new Font("Consolas", 9f);
+        internal static Func<RichTextBox> richTextBoxFactory = () => new RichTextBox();
+        internal static Func<TextBox> plainTextBoxFactory = () => new TextBox();
+
+        internal static Form? ActiveLogViewerForTest => activeLogViewer;
+        internal static bool RichTextBoxUnavailableForTest => richTextBoxUnavailable;
+
+        internal static void ResetLogViewerStateForTest()
+        {
+            var viewer = activeLogViewer;
+            activeLogViewer = null;
+            if (viewer != null && !viewer.IsDisposed)
+            {
+                try { viewer.Dispose(); } catch { }
+            }
+            richTextBoxUnavailable = false;
+            logFontFactory = () => new Font("Consolas", 9f);
+            richTextBoxFactory = () => new RichTextBox();
+            plainTextBoxFactory = () => new TextBox();
+        }
+
+        private sealed class LogViewerForm : Form
+        {
+            private readonly bool activateOnShow;
+            protected override bool ShowWithoutActivation => !activateOnShow;
+
+            public LogViewerForm(bool activateOnShow)
+            {
+                this.activateOnShow = activateOnShow;
+            }
+        }
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
@@ -200,160 +235,276 @@ namespace OLock
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out timestamp);
         }
 
-        internal static void ShowLogViewer()
+        internal static void ShowLogViewer() => ShowLogViewerCore();
+
+        internal static Form ShowLogViewerCore(bool activateOnShow = true, bool showInTaskbar = true, double opacity = 1.0)
         {
-            var form = new Form
+            if (activeLogViewer != null && !activeLogViewer.IsDisposed)
             {
-                Text = $"{APP_NAME} Log",
-                Width = 780,
-                Height = 560,
-                StartPosition = FormStartPosition.CenterScreen,
-                MinimizeBox = false,
-                MaximizeBox = false,
-                FormBorderStyle = FormBorderStyle.FixedDialog
-            };
-
-            // 工具条：搜索 + 级别过滤 + 操作按钮
-            var toolPanel = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                Height = 36,
-                Padding = new Padding(4),
-                FlowDirection = FlowDirection.LeftToRight
-            };
-
-            var searchBox = new TextBox { Width = 180, PlaceholderText = Tr("tray_log_search") };
-            var levelCombo = new ComboBox { Width = 120, DropDownStyle = ComboBoxStyle.DropDownList };
-            levelCombo.Items.AddRange(new object[]
-            {
-                Tr("tray_log_level_all"), Tr("tray_log_level_info"), Tr("tray_log_level_error")
-            });
-            levelCombo.SelectedIndex = 0;
-            var refreshBtn = new Button { Text = Tr("tray_log_refresh"), Width = 70 };
-            var copyBtn = new Button { Text = Tr("tray_log_copy"), Width = 80 };
-            var clearBtn = new Button { Text = Tr("tray_log_clear"), Width = 70 };
-            toolPanel.Controls.AddRange(new Control[] { searchBox, levelCombo, refreshBtn, copyBtn, clearBtn });
-
-            var logFont = new Font("Consolas", 9f);
-            var logBox = new RichTextBox
-            {
-                Dock = DockStyle.Fill,
-                ReadOnly = true,
-                Font = logFont,
-                WordWrap = false,
-                BackColor = Color.White
-            };
-            form.FormClosed += (_, _) => logFont.Dispose();
-
-            string[] cachedLines = Array.Empty<string>();
-            string currentFilteredText = string.Empty;
-
-            void SetRedraw(bool enable)
-            {
-                if (logBox.IsHandleCreated)
-                    SendMessage(logBox.Handle, WM_SETREDRAW, enable ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+                if (activeLogViewer.WindowState == FormWindowState.Minimized)
+                    activeLogViewer.WindowState = FormWindowState.Normal;
+                activeLogViewer.Show();
+                if (activateOnShow)
+                    activeLogViewer.Activate();
+                activeLogViewer.BringToFront();
+                return activeLogViewer;
             }
 
-            void AppendLine(string line)
+            Form? form = null;
+            FlowLayoutPanel? unownedToolPanel = null;
+            Font? unownedFont = null;
+            TextBoxBase? unownedLogBox = null;
+
+            try
             {
-                var color = ParseLevel(line) switch
+                form = new LogViewerForm(activateOnShow)
                 {
-                    LogLevel.Error => Color.Firebrick,
-                    LogLevel.Debug => Color.Gray,
-                    _ => Color.Black
+                    Text = $"{APP_NAME} Log",
+                    Width = 780,
+                    Height = 560,
+                    StartPosition = FormStartPosition.CenterScreen,
+                    MinimizeBox = false,
+                    MaximizeBox = false,
+                    FormBorderStyle = FormBorderStyle.FixedDialog,
+                    ShowInTaskbar = showInTaskbar,
+                    Opacity = opacity
                 };
-                logBox.SelectionStart = logBox.TextLength;
-                logBox.SelectionLength = 0;
-                logBox.SelectionColor = color;
-                logBox.AppendText(line + Environment.NewLine);
-            }
 
-            void RenderFilteredLog()
-            {
-                SetRedraw(false);
-                try
+                // 工具条：搜索 + 级别过滤 + 操作按钮
+                var toolPanel = new FlowLayoutPanel
                 {
-                    logBox.Clear();
-                    var sb = new StringBuilder();
-                    int levelFilter = levelCombo.SelectedIndex; // 0=全部 1=INFO及以上 2=仅ERROR
-                    string needle = searchBox.Text.Trim();
+                    Dock = DockStyle.Top,
+                    Height = 36,
+                    Padding = new Padding(4),
+                    FlowDirection = FlowDirection.LeftToRight
+                };
+                unownedToolPanel = toolPanel;
 
-                    string[] sourceLines = cachedLines.Length > 0
-                        ? cachedLines
-                        : new[] { Tr("tray_log_empty") };
+                var searchBox = new TextBox { Width = 180, PlaceholderText = Tr("tray_log_search") };
+                var levelCombo = new ComboBox { Width = 120, DropDownStyle = ComboBoxStyle.DropDownList };
+                levelCombo.Items.AddRange(new object[]
+                {
+                    Tr("tray_log_level_all"), Tr("tray_log_level_info"), Tr("tray_log_level_error")
+                });
+                levelCombo.SelectedIndex = 0;
+                var refreshBtn = new Button { Text = Tr("tray_log_refresh"), Width = 70 };
+                var copyBtn = new Button { Text = Tr("tray_log_copy"), Width = 80 };
+                var clearBtn = new Button { Text = Tr("tray_log_clear"), Width = 70 };
+                toolPanel.Controls.AddRange(new Control[] { searchBox, levelCombo, refreshBtn, copyBtn, clearBtn });
 
-                    foreach (var line in sourceLines)
-                    {
-                        var level = ParseLevel(line);
-                        if (levelFilter == 2 && level != LogLevel.Error) continue;
-                        if (levelFilter == 1 && level == LogLevel.Debug) continue;
-                        if (needle.Length > 0 && !line.Contains(needle, StringComparison.OrdinalIgnoreCase)) continue;
-                        AppendLine(line);
-                        sb.AppendLine(line);
-                    }
-                    currentFilteredText = sb.ToString();
+                var logFont = logFontFactory();
+                unownedFont = logFont;
+
+                RichTextBox? richLogBox = null;
+                TextBoxBase? createdLogBox = null;
+
+                if (!richTextBoxUnavailable && !sharedRuntimeHealthProbe())
+                {
+                    richTextBoxUnavailable = true;
+                    LogInfo("Log", "Shared .NET runtime files missing, using plain TextBox fallback for log viewer");
                 }
-                catch (Exception ex)
-                {
-                    AppendLine($"Error: {ex.Message}");
-                }
-                finally
-                {
-                    SetRedraw(true);
-                    logBox.Invalidate();
-                }
-            }
 
-            void ReloadFromDisk()
-            {
-                try
+                if (!richTextBoxUnavailable)
                 {
-                    cachedLines = ReadLogSnapshotLines();
-                }
-                catch (Exception ex)
-                {
-                    cachedLines = new[] { $"Error: {ex.Message}" };
-                }
-                RenderFilteredLog();
-            }
-
-            refreshBtn.Click += (s, e) => ReloadFromDisk();
-            levelCombo.SelectedIndexChanged += (s, e) => RenderFilteredLog();
-            searchBox.TextChanged += (s, e) => RenderFilteredLog();
-
-            copyBtn.Click += (s, e) =>
-            {
-                if (currentFilteredText.Length > 0)
-                {
+                    RichTextBox? rtb = null;
                     try
                     {
-                        Clipboard.SetText(currentFilteredText);
+                        rtb = richTextBoxFactory();
+                        rtb.Dock = DockStyle.Fill;
+                        rtb.ReadOnly = true;
+                        rtb.Font = logFont;
+                        rtb.WordWrap = false;
+                        rtb.BackColor = Color.White;
+                        richLogBox = rtb;
+                        createdLogBox = rtb;
                     }
                     catch (Exception ex)
                     {
-                        LogError("Log", $"Failed to copy log to clipboard: {Describe(ex)}");
+                        // RichTextBox.get_CreateParams 在抛 FileVersionInfo 缺失前可能已缓存 s_moduleHandle，
+                        // 若后续再次尝试构造会绕过该检查并在关窗时于 Encoding.CodePages 崩溃，因此本进程内永久锁定降级。
+                        richTextBoxUnavailable = true;
+                        try { rtb?.Dispose(); } catch { }
+                        LogError("Log", $"RichTextBox initialization failed, falling back to plain TextBox: {Describe(ex)}");
                     }
                 }
-            };
 
-            clearBtn.Click += (s, e) =>
-            {
-                try
+                if (createdLogBox == null)
                 {
-                    lock (logLock)
+                    TextBox? fallbackBox = null;
+                    try
                     {
-                        if (logFilePath != null)
-                            File.WriteAllText(logFilePath, string.Empty);
+                        fallbackBox = plainTextBoxFactory();
+                        fallbackBox.Dock = DockStyle.Fill;
+                        fallbackBox.Multiline = true;
+                        fallbackBox.ReadOnly = true;
+                        fallbackBox.ScrollBars = ScrollBars.Both;
+                        fallbackBox.Font = logFont;
+                        fallbackBox.WordWrap = false;
+                        fallbackBox.BackColor = Color.White;
+                        fallbackBox.MaxLength = 0; // 解除默认 32KB 截断，覆盖 500KB 日志轮转上限
+                        createdLogBox = fallbackBox;
                     }
-                    ReloadFromDisk();
+                    catch
+                    {
+                        try { fallbackBox?.Dispose(); } catch { }
+                        throw;
+                    }
                 }
-                catch { }
-            };
 
-            ReloadFromDisk();
-            form.Controls.Add(logBox);
-            form.Controls.Add(toolPanel);
-            form.Show();
+                TextBoxBase viewerBox = createdLogBox;
+                unownedLogBox = viewerBox;
+
+                string[] cachedLines = Array.Empty<string>();
+                string currentFilteredText = string.Empty;
+
+                void SetRedraw(bool enable)
+                {
+                    if (viewerBox.IsHandleCreated)
+                        SendMessage(viewerBox.Handle, WM_SETREDRAW, enable ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+                }
+
+                void AppendRichLine(RichTextBox rtbTarget, string line)
+                {
+                    var color = ParseLevel(line) switch
+                    {
+                        LogLevel.Error => Color.Firebrick,
+                        LogLevel.Debug => Color.Gray,
+                        _ => Color.Black
+                    };
+                    rtbTarget.SelectionStart = rtbTarget.TextLength;
+                    rtbTarget.SelectionLength = 0;
+                    rtbTarget.SelectionColor = color;
+                    rtbTarget.AppendText(line + Environment.NewLine);
+                }
+
+                void RenderFilteredLog()
+                {
+                    SetRedraw(false);
+                    try
+                    {
+                        var sb = new StringBuilder();
+                        int levelFilter = levelCombo.SelectedIndex; // 0=全部 1=INFO及以上 2=仅ERROR
+                        string needle = searchBox.Text.Trim();
+
+                        string[] sourceLines = cachedLines.Length > 0
+                            ? cachedLines
+                            : new[] { Tr("tray_log_empty") };
+
+                        if (richLogBox != null)
+                            richLogBox.Clear();
+
+                        foreach (var line in sourceLines)
+                        {
+                            var level = ParseLevel(line);
+                            if (levelFilter == 2 && level != LogLevel.Error) continue;
+                            if (levelFilter == 1 && level == LogLevel.Debug) continue;
+                            if (needle.Length > 0 && !line.Contains(needle, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (richLogBox != null)
+                                AppendRichLine(richLogBox, line);
+                            sb.AppendLine(line);
+                        }
+                        currentFilteredText = sb.ToString();
+                        if (richLogBox == null)
+                        {
+                            viewerBox.Text = currentFilteredText;
+                            viewerBox.SelectionStart = 0;
+                            viewerBox.SelectionLength = 0;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        string errLine = $"Error: {ex.Message}";
+                        if (richLogBox != null)
+                            AppendRichLine(richLogBox, errLine);
+                        else
+                            viewerBox.Text = errLine;
+                    }
+                    finally
+                    {
+                        SetRedraw(true);
+                        viewerBox.Invalidate();
+                    }
+                }
+
+                void ReloadFromDisk()
+                {
+                    try
+                    {
+                        cachedLines = ReadLogSnapshotLines();
+                    }
+                    catch (Exception ex)
+                    {
+                        cachedLines = new[] { $"Error: {ex.Message}" };
+                    }
+                    RenderFilteredLog();
+                }
+
+                refreshBtn.Click += (s, e) => ReloadFromDisk();
+                levelCombo.SelectedIndexChanged += (s, e) => RenderFilteredLog();
+                searchBox.TextChanged += (s, e) => RenderFilteredLog();
+
+                copyBtn.Click += (s, e) =>
+                {
+                    if (currentFilteredText.Length > 0)
+                    {
+                        try
+                        {
+                            Clipboard.SetText(currentFilteredText);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogError("Log", $"Failed to copy log to clipboard: {Describe(ex)}");
+                        }
+                    }
+                };
+
+                clearBtn.Click += (s, e) =>
+                {
+                    try
+                    {
+                        lock (logLock)
+                        {
+                            if (logFilePath != null)
+                                File.WriteAllText(logFilePath, string.Empty);
+                        }
+                        ReloadFromDisk();
+                    }
+                    catch { }
+                };
+
+                ReloadFromDisk();
+                form.Controls.Add(viewerBox);
+                unownedLogBox = null;
+                form.Controls.Add(toolPanel);
+                unownedToolPanel = null;
+
+                Form ownedForm = form;
+                Font ownedFont = logFont;
+                unownedFont = null;
+                ownedForm.Disposed += (_, _) =>
+                {
+                    if (ReferenceEquals(activeLogViewer, ownedForm))
+                        activeLogViewer = null;
+                    ownedFont.Dispose();
+                };
+
+                activeLogViewer = ownedForm;
+                ownedForm.Show();
+                if (activateOnShow)
+                    ownedForm.Activate();
+                form = null;
+                return ownedForm;
+            }
+            catch
+            {
+                if (form != null && ReferenceEquals(activeLogViewer, form))
+                    activeLogViewer = null;
+                try { unownedLogBox?.Dispose(); } catch { }
+                try { unownedToolPanel?.Dispose(); } catch { }
+                try { form?.Dispose(); } catch { }
+                try { unownedFont?.Dispose(); } catch { }
+                throw;
+            }
         }
     }
 }
