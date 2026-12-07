@@ -99,7 +99,8 @@ namespace OLock
         private static bool inFlightHeartbeatCounted = false; // 慢扫描跨秒时防止在途跳与完成跳重复计次
         private static Task<(bool AppRunning, bool? PhoneConnected)>? inFlightFactTask;
         private static int monitorGeneration = 0;   // 模式切换代次，丢弃状态变化前的在途检查结果
-        private static SynchronizationContext? mainUiContext;
+        private static volatile SynchronizationContext? mainUiContext;
+        private static int mainUiThreadId = -1;
         private static Mutex? singleInstanceMutex;
         private static bool ownsSingleInstanceMutex;
         private static readonly CancellationTokenSource startupUpdateCts = new CancellationTokenSource();
@@ -138,7 +139,19 @@ namespace OLock
 
         internal static void ResetRuntimeRestartStateForTest() => Interlocked.Exchange(ref runtimeRestartAttempted, 0);
 
-        internal static void SetMainUiContextForTest(SynchronizationContext? ctx) => mainUiContext = ctx;
+        internal static void SetMainUiContextForTest(SynchronizationContext? ctx, int? uiThreadId = null)
+        {
+            Volatile.Write(
+                ref mainUiThreadId,
+                uiThreadId ?? (ctx != null ? Environment.CurrentManagedThreadId : -1));
+            mainUiContext = ctx;
+        }
+
+        private static bool IsOnMainUiThread()
+        {
+            int uiThreadId = Volatile.Read(ref mainUiThreadId);
+            return uiThreadId == -1 || Environment.CurrentManagedThreadId == uiThreadId;
+        }
 
         internal static void ResetTickStateForTest()
         {
@@ -236,19 +249,22 @@ namespace OLock
             // 初始化托盘图标
             InitTrayIcon();
 
-            // 监听系统电源事件 (S3唤醒)
-            SystemEvents.PowerModeChanged += OnPowerModeChanged;
-
             // 启动监控定时器 (UI 线程，1秒一跳)
             monitorTimer = new System.Windows.Forms.Timer();
             monitorTimer.Interval = 1000;
             monitorTimer.Tick += MonitorTick;
             StartWaitingForApp();
 
-            // 监听二次启动信号：当托盘被 Win11 隐藏在溢出区时，再次双击 OLock.exe 即可直接唤起连接测试窗口
+            // 监听系统电源事件与二次启动信号前，先确立主 UI 上下文及线程亲和身份，避免后台事件早于上下文初始化触发
             var uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             SynchronizationContext.SetSynchronizationContext(uiContext);
+            Volatile.Write(ref mainUiThreadId, Environment.CurrentManagedThreadId);
             mainUiContext = uiContext;
+
+            // 监听系统电源事件 (S3唤醒)
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+            // 监听二次启动信号：当托盘被 Win11 隐藏在溢出区时，再次双击 OLock.exe 即可直接唤起连接测试窗口
             RegisteredWaitHandle waitHandle = ThreadPool.RegisterWaitForSingleObject(
                 showTestEvent,
                 (_, timedOut) =>
@@ -297,10 +313,26 @@ namespace OLock
             else if (e.Mode == PowerModes.Resume)
             {
                 LogInfo("Power", "System resumed (S3 Resume) -> resetting monitor");
-                if (mainUiContext != null && SynchronizationContext.Current != mainUiContext)
-                    mainUiContext.Post(_ => HandlePowerResume(), null);
-                else
+                var uiCtx = mainUiContext;
+                if (uiCtx != null && SynchronizationContext.Current != uiCtx)
+                {
+                    try
+                    {
+                        uiCtx.Post(_ => HandlePowerResume(), null);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogError("Power", $"Failed to dispatch power resume to UI thread: {Describe(ex)}");
+                    }
+                }
+                else if (IsOnMainUiThread())
+                {
                     HandlePowerResume();
+                }
+                else
+                {
+                    LogError("Power", "Skipped power resume handling because UI context is unavailable on non-UI thread");
+                }
             }
         }
 
@@ -389,6 +421,7 @@ namespace OLock
             if (sharedRuntimeHealthProbe())
                 return;
 
+            bool canDirectFallback = allowDirectFallbackWhenNoUiContext && IsOnMainUiThread();
             var uiCtx = mainUiContext;
             if (uiCtx != null)
             {
@@ -397,14 +430,15 @@ namespace OLock
                     uiCtx.Post(_ => TryRestartForRuntimeRefresh(reason), null);
                     return;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    if (!allowDirectFallbackWhenNoUiContext)
+                    LogError("App", $"Failed to schedule runtime refresh restart on UI context ({reason}): {Describe(ex)}");
+                    if (!canDirectFallback)
                         return;
                 }
             }
 
-            if (allowDirectFallbackWhenNoUiContext)
+            if (canDirectFallback)
                 TryRestartForRuntimeRefresh(reason);
         }
 

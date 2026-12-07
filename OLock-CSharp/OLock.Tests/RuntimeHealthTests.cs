@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -736,6 +737,314 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ScheduleRuntimeRefreshRestart_WhenNoUiContextOrPostThrowsAndDirectFallbackDisabled_DoesNotRestart()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_sched_nofb_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_sched_nofb_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ =>
+                {
+                    starterCalls++;
+                    return Process.GetCurrentProcess();
+                };
+
+                // 场景 1：无 UI 上下文且禁止直接同步回退 -> 不得重启
+                Program.SetMainUiContextForTest(null);
+                Program.ScheduleRuntimeRefreshRestart("bg without ui", allowDirectFallbackWhenNoUiContext: false);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+
+                // 场景 2：UI 上下文 Post 抛异常且禁止直接同步回退 -> 吞错记日志且不得重启
+                var throwingCtx = new ThrowingSyncContext();
+                Program.SetMainUiContextForTest(throwingCtx);
+                Program.ScheduleRuntimeRefreshRestart("bg post throw", allowDirectFallbackWhenNoUiContext: false);
+                Assert.Equal(1, throwingCtx.PostAttempts);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Contains("Failed to schedule runtime refresh restart on UI context", File.ReadAllText(tempLog));
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ScheduleRuntimeRefreshRestart_FromNonUiThread_NeverFallsBackSynchronouslyWhenPostThrowsOrUiContextMissing()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_sched_nonui_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_sched_nonui_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+            int uiThreadId = Environment.CurrentManagedThreadId;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ =>
+                {
+                    starterCalls++;
+                    return Process.GetCurrentProcess();
+                };
+
+                // 场景 1：非 UI 线程调用且 Post 抛错，即使 allowDirectFallbackWhenNoUiContext=true 也不得在非 UI 线程同步回退
+                var throwingCtx = new ThrowingSyncContext();
+                Program.SetMainUiContextForTest(throwingCtx, uiThreadId);
+                int workerThreadId = RunOnDedicatedBackgroundThread(() =>
+                {
+                    Program.ScheduleRuntimeRefreshRestart("worker post throw", allowDirectFallbackWhenNoUiContext: true);
+                    return Environment.CurrentManagedThreadId;
+                });
+                Assert.NotEqual(uiThreadId, workerThreadId);
+                Assert.Equal(1, throwingCtx.PostAttempts);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+
+                // 场景 2：非 UI 线程调用且 mainUiContext==null（已记录主 UI 线程 ID），同样不得跨线程同步执行退出/释放互斥锁
+                Program.SetMainUiContextForTest(null, uiThreadId);
+                int workerThreadId2 = RunOnDedicatedBackgroundThread(() =>
+                {
+                    Program.ScheduleRuntimeRefreshRestart("worker null ctx", allowDirectFallbackWhenNoUiContext: true);
+                    return Environment.CurrentManagedThreadId;
+                });
+                Assert.NotEqual(uiThreadId, workerThreadId2);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void OnPowerModeChanged_WhenPostThrowsFromNonUiThread_CatchesAndLogsWithoutCrashing()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_power_post_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevStarter = Program.processStarter;
+            int starterCalls = 0;
+            int uiThreadId = Environment.CurrentManagedThreadId;
+
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.processStarter = _ =>
+                {
+                    starterCalls++;
+                    return Process.GetCurrentProcess();
+                };
+
+                var throwingCtx = new ThrowingSyncContext();
+                Program.SetMainUiContextForTest(throwingCtx, uiThreadId);
+
+                int workerThreadId = RunOnDedicatedBackgroundThread(() =>
+                {
+                    Program.OnPowerModeChanged(null!, new PowerModeChangedEventArgs(PowerModes.Resume));
+                    return Environment.CurrentManagedThreadId;
+                });
+
+                Assert.NotEqual(uiThreadId, workerThreadId);
+                Assert.Equal(1, throwingCtx.PostAttempts);
+                Assert.Equal(0, starterCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Contains("Failed to dispatch power resume to UI thread", File.ReadAllText(tempLog));
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.processStarter = prevStarter;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task UpdateService_CheckForUpdateAsync_WhenFileNotFoundOnBrokenRuntime_SchedulesDeferredRestartWithoutDirectFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_upd_check_fnf_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_upd_check_fnf_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevApiGet = UpdateService.releaseApiGetAsync;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+            string? capturedArgs = null;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetShutdownStateForTest();
+                Program.ResetRuntimeRestartStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    starterCalls++;
+                    capturedArgs = psi.Arguments;
+                    return Process.GetCurrentProcess();
+                };
+                UpdateService.releaseApiGetAsync = (_, _) =>
+                    Task.FromException<HttpResponseMessage>(new FileNotFoundException(
+                        "Could not load file or assembly",
+                        "System.Net.Sockets, Version=8.0.0.0"));
+
+                // 无 UI 上下文时：allowDirectFallbackWhenNoUiContext=false，不得在后台线程直接回退重启
+                Program.SetMainUiContextForTest(null);
+                var resultWithoutUi = await UpdateService.CheckForUpdateAsync();
+                Assert.Equal(UpdateCheckStatus.Failed, resultWithoutUi.Status);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+
+                // 有 UI 上下文时：投递到 UI 上下文队列延迟执行 --runtime-restart，不在后台线程直接触发
+                var deferredCtx = new DeferredSyncContext();
+                Program.SetMainUiContextForTest(deferredCtx);
+                var resultWithUi = await UpdateService.CheckForUpdateAsync();
+                Assert.Equal(UpdateCheckStatus.Failed, resultWithUi.Status);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                deferredCtx.FlushAll();
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.Equal(Program.RuntimeRestartArg, capturedArgs);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                UpdateService.releaseApiGetAsync = prevApiGet;
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetShutdownStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void RestartIntoUpdatedExecutable_WhenExePathHasNoDirectory_FallsBackWorkingDirectoryToBaseDirectory()
+        {
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            ProcessStartInfo? capturedPsi = null;
+            int exitCalls = 0;
+
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    capturedPsi = psi;
+                    return Process.GetCurrentProcess();
+                };
+
+                const string relativeExeName = "OLock.exe";
+                Assert.Equal(string.Empty, Path.GetDirectoryName(relativeExeName));
+
+                Program.RestartIntoUpdatedExecutable(relativeExeName);
+
+                Assert.NotNull(capturedPsi);
+                Assert.Equal(relativeExeName, capturedPsi!.FileName);
+                Assert.Equal(Program.UpdatedRestartArg, capturedPsi.Arguments);
+                Assert.Equal(AppContext.BaseDirectory, capturedPsi.WorkingDirectory);
+                Assert.Equal(1, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetShutdownStateForTest();
+            }
+        }
+
         private sealed class DeferredSyncContext : SynchronizationContext
         {
             private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();
@@ -752,6 +1061,43 @@ namespace OLock.Tests
                     item.Callback(item.State);
                 }
             }
+        }
+
+        private sealed class ThrowingSyncContext : SynchronizationContext
+        {
+            private int postAttempts;
+            public int PostAttempts => Volatile.Read(ref postAttempts);
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                Interlocked.Increment(ref postAttempts);
+                throw new InvalidOperationException("Simulated UI SynchronizationContext Post failure");
+            }
+        }
+
+        private static T RunOnDedicatedBackgroundThread<T>(Func<T> action)
+        {
+            T result = default!;
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    result = action();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+            })
+            {
+                IsBackground = true
+            };
+            thread.Start();
+            thread.Join();
+            if (error != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            return result;
         }
 
         private static void KillProcessIfAlive(int? pid)

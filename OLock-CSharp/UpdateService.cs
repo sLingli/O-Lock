@@ -72,6 +72,10 @@ namespace OLock
         private static readonly HttpClient apiHttpClient = CreateHttpClient(forGitHubApi: true);
         private static readonly HttpClient downloadHttpClient = CreateHttpClient(forGitHubApi: false);
 
+        // 测试注入钩子：默认直连 apiHttpClient
+        internal static Func<string, CancellationToken, Task<HttpResponseMessage>> releaseApiGetAsync =
+            (url, ct) => apiHttpClient.GetAsync(url, HttpCompletionOption.ResponseContentRead, ct);
+
         private static ProductInfoHeaderValue CreateUserAgentHeader()
         {
             string uaVersion = string.IsNullOrWhiteSpace(AppVersion) ? "1.0" : AppVersion.Trim();
@@ -319,7 +323,7 @@ namespace OLock
 
             try
             {
-                using var response = await apiHttpClient.GetAsync(LatestReleaseApiUrl, HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+                using var response = await releaseApiGetAsync(LatestReleaseApiUrl, timeoutCts.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     string err = $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})";
