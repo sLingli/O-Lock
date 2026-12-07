@@ -404,6 +404,149 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ShowLogViewer_WhenNormalCloseThrowsInRichTextBoxDispose_DisposesFontClearsActiveAndLatchesFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_close_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            int rtbCalls = 0;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    return new FailingDisposeRichTextBox();
+                };
+                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Close-throw recovery" });
+
+                // 使用生产默认的 LogViewerForm 正常打开日志窗口
+                Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Same(viewer, Logging.ActiveLogViewerForTest);
+                Assert.False(Logging.RichTextBoxUnavailableForTest);
+                Assert.Equal(1, rtbCalls);
+
+                // 用户正常关闭窗口期间 RichTextBox.Dispose 抛出 Encoding.CodePages 缺失异常：
+                // Form.Close() 经 WM_CLOSE 进入 WndProc，WinForms 会将未捕获异常派发至 Application.ThreadException
+                // （生产中由 HandleUnhandledUiException 接管触发运行时自重启），同时字体、活跃引用与降级锁全部落地。
+                Exception? capturedThreadException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedThreadException = e.Exception;
+                Application.ThreadException += onThreadException;
+                try
+                {
+                    viewer.Close();
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.IsType<FileNotFoundException>(capturedThreadException);
+                Assert.True(viewer.IsDisposed);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+
+                // 再次打开日志窗口：必须跳过 RichTextBox，直走普通 TextBox 正常展示日志
+                using Form recovered = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Equal(1, rtbCalls);
+                var plainBox = recovered.Controls.OfType<TextBox>().Single();
+                Assert.Contains("Close-throw recovery", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenDirectDisposeThrowsInRichTextBox_DisposesFontClearsActiveAndLatchesFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_dispose_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Direct-dispose recovery" });
+
+                Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Throws<FileNotFoundException>(() => viewer.Dispose());
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenRichTextBoxHandleCreationThrows_FallsBackToPlainTextBoxImmediately()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_handle_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            int rtbCalls = 0;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    return new DelayedHandleFailingRichTextBox();
+                };
+                File.WriteAllLines(tempLog, new[]
+                {
+                    "[2026-12-06 15:41:09] INFO: [App] Handle-fallback line",
+                    "[2026-12-06 15:41:10] ERROR: [App] Handle-fallback error"
+                });
+
+                // 构造期不抛错、仅在句柄创建阶段 CreateParams 抛 FileNotFoundException：
+                // 必须在 RichTextBox 初始化块内被提前捕获并立即降级为普通 TextBox，而不是在 ReloadFromDisk 内被吞掉
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Equal(1, rtbCalls);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.Empty(viewer.Controls.OfType<RichTextBox>());
+                var plainBox = viewer.Controls.OfType<TextBox>().Single();
+                Assert.Contains("Handle-fallback line", plainBox.Text);
+                Assert.Contains("Handle-fallback error", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
         private sealed class FailingShowForm : Form
         {
             protected override bool ShowWithoutActivation => true;
@@ -428,6 +571,26 @@ namespace OLock.Tests
                     throw new FileNotFoundException("Simulated close missing assembly", "System.Text.Encoding.CodePages");
                 }
                 base.Dispose(disposing);
+            }
+        }
+
+        private sealed class DelayedHandleFailingRichTextBox : RichTextBox
+        {
+            private readonly bool constructed;
+
+            public DelayedHandleFailingRichTextBox()
+            {
+                constructed = true;
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    if (constructed)
+                        throw new FileNotFoundException("Simulated handle creation missing assembly", "System.Diagnostics.FileVersionInfo");
+                    return base.CreateParams;
+                }
             }
         }
     }

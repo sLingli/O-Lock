@@ -59,11 +59,43 @@ namespace OLock
         private sealed class LogViewerForm : Form
         {
             private readonly bool activateOnShow;
+            private Action<Exception>? onChildDisposeError;
+            private Action? onDisposeFinally;
+
             protected override bool ShowWithoutActivation => !activateOnShow;
 
             public LogViewerForm(bool activateOnShow)
             {
                 this.activateOnShow = activateOnShow;
+            }
+
+            internal void AttachDisposeHooks(Action<Exception> onChildDisposeError, Action onDisposeFinally)
+            {
+                this.onChildDisposeError = onChildDisposeError;
+                this.onDisposeFinally = onDisposeFinally;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (!disposing)
+                {
+                    base.Dispose(false);
+                    return;
+                }
+
+                try
+                {
+                    base.Dispose(true);
+                }
+                catch (Exception ex)
+                {
+                    try { onChildDisposeError?.Invoke(ex); } catch { }
+                    throw;
+                }
+                finally
+                {
+                    try { onDisposeFinally?.Invoke(); } catch { }
+                }
             }
         }
 
@@ -324,6 +356,9 @@ namespace OLock
                         rtb.Font = logFont;
                         rtb.WordWrap = false;
                         rtb.BackColor = Color.White;
+                        // 提前触发句柄创建与字符格式初始化，避免延迟到 ReloadFromDisk/RenderFilteredLog 时被吞错而无法降级为 TextBox
+                        _ = rtb.Handle;
+                        rtb.SelectionColor = Color.Black;
                         richLogBox = rtb;
                         createdLogBox = rtb;
                     }
@@ -422,6 +457,8 @@ namespace OLock
                     }
                     catch (Exception ex)
                     {
+                        if (richLogBox != null && ContainsFileNotFoundException(ex))
+                            richTextBoxUnavailable = true;
                         string errLine = $"Error: {ex.Message}";
                         currentFilteredText = errLine;
                         try
@@ -499,12 +536,34 @@ namespace OLock
                 unownedToolPanel = null;
 
                 Form ownedForm = form;
-                ownedForm.Disposed += (_, _) =>
+                void CleanupViewerOwnership()
                 {
                     if (ReferenceEquals(activeLogViewer, ownedForm))
                         activeLogViewer = null;
                     DisposeFontOnce();
+                }
+
+                if (ownedForm is LogViewerForm viewerForm)
+                {
+                    viewerForm.AttachDisposeHooks(
+                        ex =>
+                        {
+                            if (richLogBox != null)
+                                richTextBoxUnavailable = true;
+                            LogError("Log", $"Log viewer dispose failed, latching plain TextBox fallback: {Describe(ex)}");
+                        },
+                        CleanupViewerOwnership);
+                }
+
+                ownedForm.FormClosed += (_, _) =>
+                {
+                    if (ReferenceEquals(activeLogViewer, ownedForm))
+                        activeLogViewer = null;
+                    if (ownedForm is not LogViewerForm)
+                        DisposeFontOnce();
                 };
+
+                ownedForm.Disposed += (_, _) => CleanupViewerOwnership();
 
                 activeLogViewer = ownedForm;
                 ownedForm.Show();
