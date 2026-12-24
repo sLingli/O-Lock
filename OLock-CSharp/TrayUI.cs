@@ -112,6 +112,9 @@ namespace OLock
             var quitItem = new ToolStripMenuItem(Tr("tray_quit"));
             quitItem.Click += (s, e) =>
             {
+                if (IsShuttingDown)
+                    return;
+
                 if (UpdateForm.IsApplyingUpdate)
                 {
                     LogInfo("App", "Quit ignored while update replacement is in progress");
@@ -126,6 +129,14 @@ namespace OLock
                 {
                     ctx.Post(_ =>
                     {
+                        if (IsShuttingDown)
+                            return;
+                        if (UpdateForm.IsApplyingUpdate)
+                        {
+                            LogInfo("App", "Deferred quit ignored while update replacement is in progress");
+                            UpdateForm.BringActiveWindowToFront();
+                            return;
+                        }
                         ShutdownForExit();
                         exitApplicationAction();
                     }, null);

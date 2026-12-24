@@ -610,6 +610,69 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void TrayUI_DeferredQuitCallback_RechecksIsApplyingUpdateAndIsShuttingDownBeforeExit()
+        {
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevExit = TrayUI.exitApplicationAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            string prevLang = Localization.currentLang;
+            var queuedCtx = new DeferredSyncContext();
+            int exitCalls = 0;
+
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(queuedCtx);
+                Localization.currentLang = "en";
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                TrayUI.exitApplicationAction = () => exitCalls++;
+                TrayUI.InitTrayIcon();
+
+                var quitItem = TrayUI.TrayIconForTest!.ContextMenuStrip!.Items
+                    .OfType<ToolStripMenuItem>()
+                    .First(i => i.Text == Localization.Tr("tray_quit"));
+
+                // 场景 1 (L1): 点击「退出」后、延迟回调执行前后台切入自更新替换阶段 -> 延迟回调必须二次拦截，绝不关停托盘
+                quitItem.PerformClick();
+                Assert.Equal(1, queuedCtx.PendingCount);
+
+                UpdateForm.NotifyApplyStateChanged(true);
+                try
+                {
+                    queuedCtx.FlushAll();
+                    Assert.Equal(0, exitCalls);
+                    Assert.False(Program.IsShuttingDown);
+                    Assert.NotNull(TrayUI.TrayIconForTest);
+                }
+                finally
+                {
+                    UpdateForm.NotifyApplyStateChanged(false);
+                }
+
+                // 场景 2 (L1): 点击「退出」后、延迟回调执行前进程已进入 IsShuttingDown -> 不重复触发 exitApplicationAction
+                quitItem.PerformClick();
+                Assert.Equal(1, queuedCtx.PendingCount);
+                Program.ShutdownForExit();
+
+                queuedCtx.FlushAll();
+                Assert.Equal(0, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                TrayUI.exitApplicationAction = prevExit;
+                TrayUI.DisposeTrayIcon();
+                Program.ResetLifecycleStateForTest();
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Localization.currentLang = prevLang;
+            }
+        }
+
         private sealed class DeferredSyncContext : SynchronizationContext
         {
             private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();
