@@ -709,21 +709,38 @@ namespace OLock.Tests
                 };
                 window.Show();
                 window.RenderCheckResultForTest(release);
-                window.installExecutorForTest = (_, _, _, _) =>
-                    Task.FromException(new FileNotFoundException(
+                bool enteredApply = false;
+                bool wasApplyingBeforeThrow = false;
+                window.installExecutorForTest = (_, _, _, tryEnterApply) =>
+                {
+                    enteredApply = tryEnterApply != null && tryEnterApply();
+                    wasApplyingBeforeThrow = UpdateForm.IsApplyingUpdate;
+                    return Task.FromException(new FileNotFoundException(
                         "Could not load file or assembly",
                         "System.IO.Compression.ZipFile, Version=8.0.0.0"));
+                };
 
                 Task installTask = window.RunInstallForTestAsync();
-                deferredCtx.FlushAll();
                 Assert.True(installTask.IsCompletedSuccessfully);
+                Assert.True(enteredApply);
+                Assert.True(wasApplyingBeforeThrow);
 
-                // StartDownloadAndInstallAsync 的 catch 已清掉 IsApplyingUpdate 并投递 --runtime-restart
+                // StartDownloadAndInstallAsync 的 catch 已清掉 IsApplyingUpdate 并仅投递延迟重启（尚未同步执行）
                 Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.True(deferredCtx.PendingCount >= 1);
+
+                deferredCtx.FlushAll();
                 Assert.Equal(1, starterCalls);
                 Assert.Equal(1, exitCalls);
                 Assert.Equal(Program.RuntimeRestartArg, capturedArgs);
                 Assert.True(Program.IsShuttingDown);
+                // 迟到的 LockUiForApply 不得覆盖失败状态文案或锁死按钮
+                Assert.DoesNotContain(Localization.Tr("update_applying"), window.StatusLabelTextForTest);
+                Assert.True(window.CloseButtonEnabledForTest);
+                Assert.True(window.RecheckOrCancelButtonEnabledForTest);
             }
             finally
             {
@@ -1459,6 +1476,183 @@ namespace OLock.Tests
                 Program.exitForUpdateAction = prevExitAction;
                 Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_DuringDownloadBeforeApply_BlocksRuntimeRefreshRestartAndRuntimeRestartingBlocksApplyPhase()
+        {
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_h1_win_{Guid.NewGuid():N}.exe");
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            var deferredCtx = new DeferredSyncContext();
+            int starterCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                SynchronizationContext.SetSynchronizationContext(deferredCtx);
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                // 场景 1: 下载尚未进入 apply 阶段 (IsApplyingUpdate == false)，但进程已处于 Updating，必须阻止运行时热重启
+                using (var window = new UpdateWindow(release, activateOnShow: false) { ShowInTaskbar = false, Opacity = 0 })
+                {
+                    window.Show();
+                    window.RenderCheckResultForTest(release);
+                    var downloadGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    window.installExecutorForTest = (_, _, ct, _) =>
+                    {
+                        ct.Register(() => downloadGate.TrySetCanceled(ct));
+                        return downloadGate.Task;
+                    };
+
+                    Task installTask = window.RunInstallForTestAsync();
+                    Assert.False(UpdateForm.IsApplyingUpdate);
+                    Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+
+                    Program.ScheduleRuntimeRefreshRestart("S3 Resume during download");
+                    Assert.Equal(0, deferredCtx.PendingCount);
+                    Assert.False(Program.TryRestartForRuntimeRefresh("direct during download"));
+                    Assert.Equal(0, starterCalls);
+
+                    // 取消下载后恢复 Idle
+                    window.SimulateCancelClickForTest();
+                    deferredCtx.FlushAll();
+                    Assert.True(installTask.IsCompleted);
+                    Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                }
+
+                // 场景 2: TryRestartForRuntimeRefresh 正处于探测期 (RuntimeRestarting) -> 后台线程调用 TryEnterApplyPhaseForTest 必须被拒
+                using (var window2 = new UpdateWindow(release, activateOnShow: false) { ShowInTaskbar = false, Opacity = 0 })
+                {
+                    window2.Show();
+                    bool applyEnteredDuringProbe = true;
+                    Program.processStarter = _ =>
+                    {
+                        starterCalls++;
+                        applyEnteredDuringProbe = window2.TryEnterApplyPhaseForTest();
+                        return Process.GetCurrentProcess();
+                    };
+
+                    Assert.True(Program.TryRestartForRuntimeRefresh("h1-window-probe"));
+                    Assert.False(applyEnteredDuringProbe);
+                    Assert.False(UpdateForm.IsApplyingUpdate);
+                    Assert.Equal(1, starterCalls);
+                }
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_WhenRunCheckThrowsMissingRuntimeException_RecoversUiAndSchedulesDeferredRestart()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_m4_check_ex_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m4_check_ex_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            string prevLang = Localization.currentLang;
+            var deferredCtx = new DeferredSyncContext();
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Localization.currentLang = "en";
+                SynchronizationContext.SetSynchronizationContext(deferredCtx);
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                var prefetched = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2"
+                };
+
+                using var window = new UpdateWindow(prefetched, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                window.Show();
+                window.checkExecutorForTest = _ =>
+                    Task.FromException<UpdateCheckResult>(new DllNotFoundException("Unable to load DLL 'System.Net.Security.Native'"));
+
+                Task checkTask = window.RunCheckForTestAsync();
+                Assert.True(checkTask.IsCompletedSuccessfully);
+                Assert.True(window.RecheckOrCancelButtonEnabledForTest);
+                Assert.False(window.InstallButtonEnabledForTest);
+                Assert.Contains("System.Net.Security.Native", window.StatusLabelTextForTest);
+                Assert.NotEqual(Localization.Tr("update_checking"), window.StatusLabelTextForTest);
+
+                // 延迟投递重启，尚未同步执行
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                deferredCtx.FlushAll();
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Localization.currentLang = prevLang;
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }

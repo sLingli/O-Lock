@@ -806,6 +806,29 @@ namespace OLock.Tests
                 reopened.RenderCheckResultForTest(prefetched);
                 Assert.False(reopened.InstallButtonEnabledForTest);
                 Assert.Equal(Localization.Tr("update_manual_recovery_locked"), reopened.StatusLabelTextForTest);
+
+                // M4: PendingManualRecovery 下即使返回 UpToDate 或 Failed 也必须优先展示红色手动恢复警告，不得显示绿色"已是最新"
+                var upToDateResult = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpToDate,
+                    CurrentVersion = "1.5.0",
+                    LatestVersion = "1.5.0"
+                };
+                reopened.RenderCheckResultForTest(upToDateResult);
+                Assert.False(reopened.InstallButtonEnabledForTest);
+                Assert.Equal(Localization.Tr("update_manual_recovery_locked"), reopened.StatusLabelTextForTest);
+                Assert.Equal(System.Drawing.Color.FromArgb(190, 0, 0), reopened.StatusLabelForeColorForTest);
+
+                var failedResult = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.Failed,
+                    CurrentVersion = "1.4.1",
+                    ErrorMessage = "HTTP 500"
+                };
+                reopened.RenderCheckResultForTest(failedResult);
+                Assert.False(reopened.InstallButtonEnabledForTest);
+                Assert.Equal(Localization.Tr("update_manual_recovery_locked"), reopened.StatusLabelTextForTest);
+                Assert.Equal(System.Drawing.Color.FromArgb(190, 0, 0), reopened.StatusLabelForeColorForTest);
             }
             finally
             {
@@ -1086,6 +1109,178 @@ namespace OLock.Tests
                 Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_AfterDisposeOrCancel_NeverReopensApplyGateUnlessFreshDownloadStarts()
+        {
+            var prevSyncCtx = SynchronizationContext.Current;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                // 场景 1 (H2): Close/Dispose 后即使后台线程刚刚跨过 ThrowIfCancellationRequested 再调 TryEnterApplyPhase，必须被永久拒绝
+                var disposedWindow = new UpdateWindow(release, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                disposedWindow.Show();
+                disposedWindow.Close();
+                disposedWindow.Dispose();
+
+                Assert.False(disposedWindow.TryEnterApplyPhaseForTest());
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                // 场景 2 (H2): 取消下载后 SetApplyingState(false) 不得清零 cancelRequested；仅发起新一轮下载才会重置
+                using var activeWindow = new UpdateWindow(release, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                activeWindow.Show();
+                var cancelGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeWindow.installExecutorForTest = (_, _, ct, _) =>
+                {
+                    ct.Register(() => cancelGate.TrySetCanceled(ct));
+                    return cancelGate.Task;
+                };
+
+                using var pumpCtx = new PumpableSyncContext();
+                SynchronizationContext.SetSynchronizationContext(pumpCtx);
+                Task firstDownload = activeWindow.RunInstallForTestAsync();
+                activeWindow.SimulateCancelClickForTest();
+                pumpCtx.PumpUntil(() => firstDownload.IsCompleted, timeoutMs: 3000);
+                Assert.True(firstDownload.IsCompleted);
+
+                // 取消完成后直接调用 ExitApplyPhaseForTest + TryEnterApplyPhaseForTest 仍必须返回 false
+                activeWindow.ExitApplyPhaseForTest();
+                Assert.False(activeWindow.TryEnterApplyPhaseForTest());
+                Assert.False(UpdateForm.IsApplyingUpdate);
+
+                // 显式发起新一轮下载后，cancelRequested 被复位，tryEnterApplyPhase 正常放行
+                bool secondEnteredApply = false;
+                activeWindow.installExecutorForTest = (_, _, _, tryEnterApply) =>
+                {
+                    secondEnteredApply = tryEnterApply != null && tryEnterApply();
+                    return Task.CompletedTask;
+                };
+                Task secondDownload = activeWindow.RunInstallForTestAsync();
+                pumpCtx.PumpUntil(() => secondDownload.IsCompleted, timeoutMs: 3000);
+                Assert.True(secondDownload.IsCompletedSuccessfully);
+                Assert.True(secondEnteredApply);
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_LongStatusErrorWithOldPath_ExpandsStatusLabelWithoutClippingOrOverlap()
+        {
+            string prevLang = Localization.currentLang;
+            try
+            {
+                Localization.currentLang = "en";
+                UpdateService.ResetRecoveryStateForTest();
+
+                var prefetched = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                using var window = new UpdateWindow(prefetched, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                window.Show();
+                int initialClientHeight = window.ClientSize.Height;
+
+                string longError =
+                    @"Updated executable failed to start (Access denied by antivirus) and automatic rollback failed. " +
+                    @"Original backup is preserved at 'C:\Users\Administrator\AppData\Local\Programs\O-Lock & Tools\v1.5.1\OLock.exe.old'. " +
+                    @"Please restore it manually or download the package from GitHub Releases.";
+                window.RenderCheckResultForTest(new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.Failed,
+                    CurrentVersion = "1.5.1",
+                    ErrorMessage = longError
+                });
+
+                Assert.True(window.StatusLabelSizeForTest.Height > 36, $"Expected statusLabel height > 36, got {window.StatusLabelSizeForTest.Height}");
+                Assert.True(window.NotesHeaderTopForTest > window.StatusLabelBottomForTest, "notesHeaderLabel must not overlap expanded statusLabel");
+                Assert.True(window.ClientSize.Height > initialClientHeight, "Form client height should expand with statusLabel");
+            }
+            finally
+            {
+                Localization.currentLang = prevLang;
+            }
+        }
+
+        [Fact]
+        public void UpdateForm_BringActiveWindowToFront_RestoresMinimizedWindowAndHandlesNullOrDisposed()
+        {
+            var prevActive = UpdateForm.ActiveWindowForTest;
+            try
+            {
+                // null 与已释放窗口均安全无异常
+                UpdateForm.SetActiveWindowForTest(null);
+                Assert.Null(Record.Exception(UpdateForm.BringActiveWindowToFront));
+
+                var prefetched = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2"
+                };
+
+                using (var window = new UpdateWindow(prefetched, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                })
+                {
+                    window.Show();
+                    window.WindowState = FormWindowState.Minimized;
+                    window.Hide();
+                    Assert.False(window.Visible);
+                    Assert.Equal(FormWindowState.Minimized, window.WindowState);
+
+                    UpdateForm.SetActiveWindowForTest(window);
+                    UpdateForm.BringActiveWindowToFront();
+
+                    Assert.Equal(FormWindowState.Normal, window.WindowState);
+                    Assert.True(window.Visible);
+                }
+
+                // 窗口释放后调用仍安全无异常
+                Assert.Null(Record.Exception(UpdateForm.BringActiveWindowToFront));
+            }
+            finally
+            {
+                UpdateForm.SetActiveWindowForTest(prevActive);
             }
         }
 

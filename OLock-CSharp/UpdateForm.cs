@@ -17,14 +17,27 @@ namespace OLock
         private static UpdateWindow? activeWindow;
         private static int applyingCount;
 
+        internal static UpdateWindow? ActiveWindowForTest => activeWindow;
+        internal static void SetActiveWindowForTest(UpdateWindow? window) => activeWindow = window;
+
         internal static bool IsApplyingUpdate => Volatile.Read(ref applyingCount) > 0;
 
         internal static void NotifyApplyStateChanged(bool applying)
         {
             if (applying)
+            {
                 Interlocked.Increment(ref applyingCount);
-            else
-                Interlocked.Decrement(ref applyingCount);
+                return;
+            }
+
+            while (true)
+            {
+                int current = Volatile.Read(ref applyingCount);
+                if (current <= 0)
+                    return;
+                if (Interlocked.CompareExchange(ref applyingCount, current - 1, current) == current)
+                    return;
+            }
         }
 
         internal static void BringActiveWindowToFront()
@@ -65,10 +78,21 @@ namespace OLock
         private static readonly Color ColorHighlight = Color.FromArgb(0, 102, 204);
         private static readonly Color ColorError = Color.FromArgb(190, 0, 0);
 
+        private const int StatusLabelTop = 66;
+        private const int StatusLabelWidth = 488;
+        private const int MinStatusLabelHeight = 36;
+        private const int MaxStatusLabelHeight = 200;
+        private const int BaseNotesHeaderTop = 108;
+        private const int BaseNotesBoxTop = 128;
+        private const int BaseProgressBarTop = 272;
+        private const int BaseProgressLabelTop = 293;
+        private const int BaseButtonsTop = 320;
+        private const int BaseClientHeight = 362;
+
         private readonly Label currentVerLabel = new Label();
         private readonly Label latestVerLabel = new Label();
         private readonly Button recheckOrCancelButton = new Button { UseMnemonic = false };
-        private readonly Label statusLabel = new Label();
+        private readonly Label statusLabel = new Label { UseMnemonic = false };
         private readonly Label notesHeaderLabel = new Label();
         private readonly TextBox notesBox = new TextBox();
         private readonly ProgressBar progressBar = new ProgressBar();
@@ -87,6 +111,7 @@ namespace OLock
         private bool isDownloading;
         private bool isApplyingUpdate;
         private bool cancelRequested;
+        private bool isDisposed;
 
         protected override bool ShowWithoutActivation => !activateOnShow;
 
@@ -123,15 +148,16 @@ namespace OLock
             recheckOrCancelButton.Text = Tr("update_btn_recheck");
             recheckOrCancelButton.Click += (_, _) => OnRecheckOrCancelClicked();
 
-            statusLabel.Location = new Point(16, 66);
-            statusLabel.Size = new Size(488, 36);
+            statusLabel.Location = new Point(16, StatusLabelTop);
+            statusLabel.Size = new Size(StatusLabelWidth, MinStatusLabelHeight);
+            statusLabel.TextChanged += (_, _) => AdjustLayoutForStatusLabel();
             statusLabel.Text = Tr("update_checking");
 
-            notesHeaderLabel.Location = new Point(16, 108);
+            notesHeaderLabel.Location = new Point(16, BaseNotesHeaderTop);
             notesHeaderLabel.Size = new Size(300, 18);
             notesHeaderLabel.Text = Tr("update_notes_label");
 
-            notesBox.Location = new Point(16, 128);
+            notesBox.Location = new Point(16, BaseNotesBoxTop);
             notesBox.Size = new Size(488, 136);
             notesBox.Multiline = true;
             notesBox.ReadOnly = true;
@@ -139,29 +165,29 @@ namespace OLock
             notesBox.WordWrap = true;
             notesBox.BackColor = SystemColors.Window;
 
-            progressBar.Location = new Point(16, 272);
+            progressBar.Location = new Point(16, BaseProgressBarTop);
             progressBar.Size = new Size(488, 18);
             progressBar.Minimum = 0;
             progressBar.Maximum = 100;
             progressBar.Visible = false;
 
-            progressLabel.Location = new Point(16, 293);
+            progressLabel.Location = new Point(16, BaseProgressLabelTop);
             progressLabel.Size = new Size(488, 18);
             progressLabel.ForeColor = SystemColors.GrayText;
             progressLabel.Visible = false;
 
-            installButton.Location = new Point(16, 320);
+            installButton.Location = new Point(16, BaseButtonsTop);
             installButton.Size = new Size(148, 28);
             installButton.Text = Tr("update_btn_install");
             installButton.Enabled = false;
             installButton.Click += async (_, _) => await StartDownloadAndInstallAsync();
 
-            openPageButton.Location = new Point(292, 320);
+            openPageButton.Location = new Point(292, BaseButtonsTop);
             openPageButton.Size = new Size(106, 28);
             openPageButton.Text = Tr("update_btn_open_page");
             openPageButton.Click += (_, _) => OpenReleasePage();
 
-            closeButton.Location = new Point(406, 320);
+            closeButton.Location = new Point(406, BaseButtonsTop);
             closeButton.Size = new Size(98, 28);
             closeButton.Text = Tr("update_btn_close");
             closeButton.Click += (_, _) => Close();
@@ -178,6 +204,8 @@ namespace OLock
             Controls.Add(openPageButton);
             Controls.Add(closeButton);
 
+            AdjustLayoutForStatusLabel();
+
             Shown += async (_, _) =>
             {
                 if (currentResult != null && currentResult.Status == UpdateCheckStatus.UpdateAvailable)
@@ -187,8 +215,43 @@ namespace OLock
             };
         }
 
+        private void AdjustLayoutForStatusLabel()
+        {
+            string text = statusLabel.Text ?? string.Empty;
+            int measuredHeight = MinStatusLabelHeight;
+            if (text.Length > 0)
+            {
+                Size measured = TextRenderer.MeasureText(
+                    text,
+                    statusLabel.Font,
+                    new Size(StatusLabelWidth, int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
+                measuredHeight = measured.Height + 6;
+            }
+
+            int statusHeight = Math.Clamp(measuredHeight, MinStatusLabelHeight, MaxStatusLabelHeight);
+            int extra = statusHeight - MinStatusLabelHeight;
+
+            if (statusLabel.Width != StatusLabelWidth || statusLabel.Height != statusHeight)
+                statusLabel.Size = new Size(StatusLabelWidth, statusHeight);
+
+            notesHeaderLabel.Location = new Point(16, BaseNotesHeaderTop + extra);
+            notesBox.Location = new Point(16, BaseNotesBoxTop + extra);
+            progressBar.Location = new Point(16, BaseProgressBarTop + extra);
+            progressLabel.Location = new Point(16, BaseProgressLabelTop + extra);
+            installButton.Location = new Point(16, BaseButtonsTop + extra);
+            openPageButton.Location = new Point(292, BaseButtonsTop + extra);
+            closeButton.Location = new Point(406, BaseButtonsTop + extra);
+
+            int targetClientHeight = BaseClientHeight + extra;
+            if (ClientSize.Height != targetClientHeight)
+                ClientSize = new Size(520, targetClientHeight);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            CancellationTokenSource? checkToCancel;
+            CancellationTokenSource? downloadToCancel;
             lock (applyGate)
             {
                 // 进入不可逆替换重启阶段后拦截用户手动关闭 ([X] / Alt+F4)，允许 Application.Exit() 正常收尾
@@ -198,9 +261,11 @@ namespace OLock
                     return;
                 }
                 cancelRequested = true;
+                checkToCancel = checkCts;
+                downloadToCancel = downloadCts;
             }
-            try { checkCts?.Cancel(); } catch { }
-            try { downloadCts?.Cancel(); } catch { }
+            try { checkToCancel?.Cancel(); } catch { }
+            try { downloadToCancel?.Cancel(); } catch { }
             base.OnFormClosing(e);
         }
 
@@ -216,13 +281,15 @@ namespace OLock
         {
             if (isDownloading)
             {
+                CancellationTokenSource? downloadToCancel;
                 lock (applyGate)
                 {
                     if (isApplyingUpdate)
                         return;
                     cancelRequested = true;
+                    downloadToCancel = downloadCts;
                 }
-                try { downloadCts?.Cancel(); } catch { }
+                try { downloadToCancel?.Cancel(); } catch { }
                 recheckOrCancelButton.Enabled = false;
                 return;
             }
@@ -237,10 +304,19 @@ namespace OLock
             if (isCheckingUpdate || isDownloading)
                 return;
 
-            isCheckingUpdate = true;
-            checkCts?.Dispose();
-            checkCts = new CancellationTokenSource();
+            CancellationTokenSource newCheckCts;
+            CancellationTokenSource? oldCheckCts;
+            lock (applyGate)
+            {
+                if (isDisposed)
+                    return;
+                oldCheckCts = checkCts;
+                newCheckCts = new CancellationTokenSource();
+                checkCts = newCheckCts;
+            }
+            try { oldCheckCts?.Dispose(); } catch { }
 
+            isCheckingUpdate = true;
             recheckOrCancelButton.Enabled = false;
             installButton.Enabled = false;
             progressBar.Visible = false;
@@ -250,18 +326,52 @@ namespace OLock
 
             try
             {
-                var result = await UpdateService.CheckForUpdateAsync(checkCts.Token);
+                var checkExecutor = checkExecutorForTest ?? UpdateService.CheckForUpdateAsync;
+                var result = await checkExecutor(newCheckCts.Token);
                 if (IsDisposed) return;
 
                 currentResult = result;
                 TrayUI.SetCachedAvailableUpdate(result);
                 RenderCheckResult(result);
             }
-            finally
+            catch (OperationCanceledException)
             {
                 if (!IsDisposed)
                 {
-                    isCheckingUpdate = false;
+                    if (UpdateService.PendingManualRecovery)
+                    {
+                        statusLabel.ForeColor = ColorError;
+                        statusLabel.Text = Tr("update_manual_recovery_locked");
+                    }
+                    else
+                    {
+                        statusLabel.ForeColor = SystemColors.ControlText;
+                        statusLabel.Text = Tr("update_failed", "Cancelled.");
+                    }
+                    installButton.Enabled = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("Update", $"Update check failed unexpectedly in UpdateWindow: {Describe(ex)}");
+                if (!IsDisposed)
+                {
+                    statusLabel.ForeColor = ColorError;
+                    statusLabel.Text = UpdateService.PendingManualRecovery
+                        ? Tr("update_manual_recovery_locked")
+                        : Tr("update_failed", ex.Message);
+                    installButton.Enabled = false;
+                }
+                if (ContainsFileNotFoundException(ex))
+                {
+                    ScheduleRuntimeRefreshRestart($"update check {ex.GetType().Name}", allowDirectFallbackWhenNoUiContext: false);
+                }
+            }
+            finally
+            {
+                isCheckingUpdate = false;
+                if (!IsDisposed)
+                {
                     recheckOrCancelButton.Enabled = true;
                 }
             }
@@ -280,6 +390,15 @@ namespace OLock
             notesBox.SelectionStart = 0;
             notesBox.SelectionLength = 0;
 
+            // 优先展示手动恢复锁定提示：即使远端检查返回 UpToDate 或 Failed，也不能用绿色"已是最新"掩盖本地 .old 备份待恢复状态
+            if (UpdateService.PendingManualRecovery)
+            {
+                statusLabel.ForeColor = ColorError;
+                statusLabel.Text = Tr("update_manual_recovery_locked");
+                installButton.Enabled = false;
+                return;
+            }
+
             switch (result.Status)
             {
                 case UpdateCheckStatus.UpToDate:
@@ -289,19 +408,11 @@ namespace OLock
                     break;
 
                 case UpdateCheckStatus.UpdateAvailable:
-                    bool canAutoInstall = !string.IsNullOrWhiteSpace(result.DownloadUrl) && !UpdateService.PendingManualRecovery;
-                    if (UpdateService.PendingManualRecovery)
-                    {
-                        statusLabel.ForeColor = ColorError;
-                        statusLabel.Text = Tr("update_manual_recovery_locked");
-                    }
-                    else
-                    {
-                        statusLabel.ForeColor = ColorHighlight;
-                        statusLabel.Text = canAutoInstall
-                            ? Tr("update_available", result.LatestVersion, result.AssetName ?? result.PackageVariant)
-                            : Tr("update_available_no_asset", result.LatestVersion);
-                    }
+                    bool canAutoInstall = !string.IsNullOrWhiteSpace(result.DownloadUrl);
+                    statusLabel.ForeColor = ColorHighlight;
+                    statusLabel.Text = canAutoInstall
+                        ? Tr("update_available", result.LatestVersion, result.AssetName ?? result.PackageVariant)
+                        : Tr("update_available_no_asset", result.LatestVersion);
                     installButton.Enabled = canAutoInstall;
                     break;
 
@@ -321,13 +432,21 @@ namespace OLock
 
         internal bool InstallButtonEnabledForTest => installButton.Enabled;
         internal bool RecheckOrCancelButtonEnabledForTest => recheckOrCancelButton.Enabled;
+        internal bool CloseButtonEnabledForTest => closeButton.Enabled;
+        internal bool OpenPageButtonEnabledForTest => openPageButton.Enabled;
         internal string StatusLabelTextForTest => statusLabel.Text;
+        internal Color StatusLabelForeColorForTest => statusLabel.ForeColor;
+        internal Size StatusLabelSizeForTest => statusLabel.Size;
+        internal int StatusLabelBottomForTest => statusLabel.Bottom;
+        internal int NotesHeaderTopForTest => notesHeaderLabel.Top;
+        internal Func<CancellationToken, Task<UpdateCheckResult>>? checkExecutorForTest;
         internal Func<UpdateCheckResult, IProgress<UpdateDownloadProgress>?, CancellationToken, Func<bool>?, Task>? installExecutorForTest;
 
         internal bool TryEnterApplyPhaseForTest() => TryEnterApplyPhaseCore();
         internal void ExitApplyPhaseForTest() => SetApplyingState(false);
         internal void SimulateCancelClickForTest() => OnRecheckOrCancelClicked();
         internal void RenderCheckResultForTest(UpdateCheckResult result) => RenderCheckResult(result);
+        internal Task RunCheckForTestAsync() => RunCheckAsync();
         internal Task RunInstallForTestAsync() => StartDownloadAndInstallAsync();
 
         private void SetApplyingState(bool applying)
@@ -335,16 +454,31 @@ namespace OLock
             bool changed = false;
             lock (applyGate)
             {
-                if (isApplyingUpdate != applying)
+                if (applying)
                 {
-                    isApplyingUpdate = applying;
+                    if (isDisposed || cancelRequested)
+                        return;
+                    if (!isApplyingUpdate)
+                    {
+                        if (!TryBeginUpdateActivity())
+                            return;
+                        isApplyingUpdate = true;
+                        changed = true;
+                    }
+                }
+                else if (isApplyingUpdate)
+                {
+                    // 注意：退出应用阶段或销毁窗口时绝不清零 cancelRequested，避免关闭窗口后放行迟到的后台替换线程
+                    isApplyingUpdate = false;
                     changed = true;
                 }
-                if (!applying)
-                    cancelRequested = false;
             }
             if (changed)
+            {
                 UpdateForm.NotifyApplyStateChanged(applying);
+                if (!applying)
+                    EndUpdateActivity();
+            }
         }
 
         private bool TryEnterApplyPhaseCore()
@@ -352,10 +486,12 @@ namespace OLock
             bool entered = false;
             lock (applyGate)
             {
-                if (cancelRequested || (downloadCts != null && downloadCts.IsCancellationRequested))
+                if (isDisposed || cancelRequested || (downloadCts != null && downloadCts.IsCancellationRequested))
                     return false;
                 if (!isApplyingUpdate)
                 {
+                    if (!TryBeginUpdateActivity())
+                        return false;
                     isApplyingUpdate = true;
                     entered = true;
                 }
@@ -365,7 +501,11 @@ namespace OLock
 
             void LockUiForApply()
             {
-                if (IsDisposed) return;
+                bool stillApplying;
+                lock (applyGate)
+                    stillApplying = isApplyingUpdate && !isDisposed;
+                if (IsDisposed || !stillApplying)
+                    return;
                 recheckOrCancelButton.Enabled = false;
                 openPageButton.Enabled = false;
                 closeButton.Enabled = false;
@@ -384,13 +524,36 @@ namespace OLock
 
         private async Task StartDownloadAndInstallAsync()
         {
-            if (currentResult == null || string.IsNullOrWhiteSpace(currentResult.DownloadUrl) || isDownloading)
+            if (currentResult == null || string.IsNullOrWhiteSpace(currentResult.DownloadUrl) || isDownloading || UpdateService.PendingManualRecovery)
                 return;
+
+            CancellationTokenSource newDownloadCts;
+            CancellationTokenSource? oldDownloadCts;
+            lock (applyGate)
+            {
+                if (isDisposed)
+                    return;
+                if (!TryBeginUpdateActivity())
+                    return;
+                // 仅在显式发起新一轮下载时复位 cancelRequested
+                cancelRequested = false;
+                oldDownloadCts = downloadCts;
+                newDownloadCts = new CancellationTokenSource();
+                downloadCts = newDownloadCts;
+            }
+            try { oldDownloadCts?.Dispose(); } catch { }
+
+            bool ownsUpdateActivity = true;
+            void ReleaseUpdateActivityOnce()
+            {
+                if (!ownsUpdateActivity)
+                    return;
+                ownsUpdateActivity = false;
+                EndUpdateActivity();
+            }
 
             isDownloading = true;
             SetApplyingState(false);
-            downloadCts?.Dispose();
-            downloadCts = new CancellationTokenSource();
 
             installButton.Enabled = false;
             closeButton.Enabled = false;
@@ -411,11 +574,12 @@ namespace OLock
             try
             {
                 var executor = installExecutorForTest ?? UpdateService.DownloadAndApplyUpdateAsync;
-                await executor(currentResult, progress, downloadCts.Token, TryEnterApplyPhaseCore);
+                await executor(currentResult, progress, newDownloadCts.Token, TryEnterApplyPhaseCore);
             }
             catch (OperationCanceledException)
             {
                 SetApplyingState(false);
+                ReleaseUpdateActivityOnce();
                 if (!IsDisposed)
                 {
                     statusLabel.ForeColor = SystemColors.ControlText;
@@ -426,6 +590,7 @@ namespace OLock
             catch (Exception ex)
             {
                 SetApplyingState(false);
+                ReleaseUpdateActivityOnce();
                 LogError("Update", $"Failed to download/apply update: {Describe(ex)}");
                 if (!IsDisposed)
                 {
@@ -437,6 +602,12 @@ namespace OLock
                 {
                     ScheduleRuntimeRefreshRestart($"update {ex.GetType().Name}");
                 }
+            }
+            finally
+            {
+                SetApplyingState(false);
+                ReleaseUpdateActivityOnce();
+                isDownloading = false;
             }
         }
 
@@ -521,14 +692,35 @@ namespace OLock
         {
             if (disposing)
             {
-                SetApplyingState(false);
-                try { checkCts?.Cancel(); } catch { }
-                checkCts?.Dispose();
-                checkCts = null;
+                CancellationTokenSource? checkToDispose;
+                CancellationTokenSource? downloadToDispose;
+                bool wasApplying = false;
 
-                try { downloadCts?.Cancel(); } catch { }
-                downloadCts?.Dispose();
-                downloadCts = null;
+                lock (applyGate)
+                {
+                    isDisposed = true;
+                    cancelRequested = true;
+                    if (isApplyingUpdate)
+                    {
+                        isApplyingUpdate = false;
+                        wasApplying = true;
+                    }
+                    checkToDispose = checkCts;
+                    checkCts = null;
+                    downloadToDispose = downloadCts;
+                    downloadCts = null;
+                }
+
+                if (wasApplying)
+                {
+                    UpdateForm.NotifyApplyStateChanged(false);
+                    EndUpdateActivity();
+                }
+
+                try { checkToDispose?.Cancel(); } catch { }
+                try { checkToDispose?.Dispose(); } catch { }
+                try { downloadToDispose?.Cancel(); } catch { }
+                try { downloadToDispose?.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
