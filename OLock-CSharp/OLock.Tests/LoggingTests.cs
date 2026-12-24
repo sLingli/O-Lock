@@ -784,6 +784,63 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ShowLogViewer_WhenRichTextBoxThrowsDuringInitialRender_FallsBackToPlainTextBoxImmediately()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_render_throw_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            int rtbCalls = 0;
+            FailingRenderRichTextBox? createdRtb = null;
+            try
+            {
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    createdRtb = new FailingRenderRichTextBox();
+                    return createdRtb;
+                };
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{RecentStamp(-10)}] INFO: [App] Render-fallback info",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Render-fallback error"
+                });
+
+                // 初始化探针（Handle / SelectionColor / Clear / AppendText("")）成功，但首次 RenderFilteredLog 写入实际日志行抛 FileNotFoundException：
+                // 必须在挂载到窗体前立即释放损坏的 RichTextBox、锁定降级并切换为完整渲染的普通 TextBox
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Equal(1, rtbCalls);
+                Assert.NotNull(createdRtb);
+                Assert.True(createdRtb!.RenderWriteAttempts >= 1);
+                Assert.True(createdRtb.IsDisposed);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.Empty(viewer.Controls.OfType<RichTextBox>());
+
+                var plainBox = viewer.Controls.OfType<TextBox>().Single();
+                Assert.Contains("Render-fallback info", plainBox.Text);
+                Assert.Contains("Render-fallback error", plainBox.Text);
+
+                // 切换后的普通 TextBox 仍响应工具栏级别过滤
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var levelCombo = toolPanel.Controls.OfType<ComboBox>().Single();
+                levelCombo.SelectedIndex = 2; // 仅 ERROR
+                Assert.DoesNotContain("Render-fallback info", plainBox.Text);
+                Assert.Contains("Render-fallback error", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
         private sealed class FailingShowForm : Form
         {
             protected override bool ShowWithoutActivation => true;
@@ -827,6 +884,26 @@ namespace OLock.Tests
                     if (constructed)
                         throw new FileNotFoundException("Simulated handle creation missing assembly", "System.Diagnostics.FileVersionInfo");
                     return base.CreateParams;
+                }
+            }
+        }
+
+        private sealed class FailingRenderRichTextBox : RichTextBox
+        {
+            public int RenderWriteAttempts { get; private set; }
+
+            [System.Diagnostics.CodeAnalysis.AllowNull]
+            public override string SelectedText
+            {
+                get => base.SelectedText;
+                set
+                {
+                    if (!string.IsNullOrEmpty(value))
+                    {
+                        RenderWriteAttempts++;
+                        throw new FileNotFoundException("Simulated render missing assembly", "System.Text.Encoding.CodePages");
+                    }
+                    base.SelectedText = value ?? string.Empty;
                 }
             }
         }

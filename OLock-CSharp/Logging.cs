@@ -377,6 +377,29 @@ namespace OLock
                 var logFont = logFontFactory();
                 createdFont = logFont;
 
+                TextBox CreatePlainTextBox()
+                {
+                    TextBox? fallbackBox = null;
+                    try
+                    {
+                        fallbackBox = plainTextBoxFactory();
+                        fallbackBox.Dock = DockStyle.Fill;
+                        fallbackBox.Multiline = true;
+                        fallbackBox.ReadOnly = true;
+                        fallbackBox.ScrollBars = ScrollBars.Both;
+                        fallbackBox.Font = logFont;
+                        fallbackBox.WordWrap = false;
+                        fallbackBox.BackColor = Color.White;
+                        fallbackBox.MaxLength = 0; // 解除默认 32KB 截断，覆盖 500KB 日志轮转上限
+                        return fallbackBox;
+                    }
+                    catch
+                    {
+                        try { fallbackBox?.Dispose(); } catch { }
+                        throw;
+                    }
+                }
+
                 TextBoxBase? createdLogBox = null;
 
                 if (!richTextBoxUnavailable && !sharedRuntimeHealthProbe())
@@ -396,9 +419,11 @@ namespace OLock
                         rtb.Font = logFont;
                         rtb.WordWrap = false;
                         rtb.BackColor = Color.White;
-                        // 提前触发句柄创建与字符格式初始化，避免延迟到 ReloadFromDisk/RenderFilteredLog 时被吞错而无法降级为 TextBox
+                        // 提前触发句柄创建、字符格式初始化与文本流写入，避免延迟到 ReloadFromDisk/RenderFilteredLog 时被吞错而无法降级为 TextBox
                         _ = rtb.Handle;
                         rtb.SelectionColor = Color.Black;
+                        rtb.Clear();
+                        rtb.AppendText(string.Empty);
                         richLogBox = rtb;
                         createdLogBox = rtb;
                     }
@@ -413,33 +438,14 @@ namespace OLock
                 }
 
                 if (createdLogBox == null)
-                {
-                    TextBox? fallbackBox = null;
-                    try
-                    {
-                        fallbackBox = plainTextBoxFactory();
-                        fallbackBox.Dock = DockStyle.Fill;
-                        fallbackBox.Multiline = true;
-                        fallbackBox.ReadOnly = true;
-                        fallbackBox.ScrollBars = ScrollBars.Both;
-                        fallbackBox.Font = logFont;
-                        fallbackBox.WordWrap = false;
-                        fallbackBox.BackColor = Color.White;
-                        fallbackBox.MaxLength = 0; // 解除默认 32KB 截断，覆盖 500KB 日志轮转上限
-                        createdLogBox = fallbackBox;
-                    }
-                    catch
-                    {
-                        try { fallbackBox?.Dispose(); } catch { }
-                        throw;
-                    }
-                }
+                    createdLogBox = CreatePlainTextBox();
 
                 TextBoxBase viewerBox = createdLogBox;
                 unownedLogBox = viewerBox;
 
                 string[] cachedLines = Array.Empty<string>();
                 string currentFilteredText = string.Empty;
+                bool lastRenderFailedOnRichTextBox = false;
 
                 void SetRedraw(bool enable)
                 {
@@ -463,6 +469,7 @@ namespace OLock
 
                 void RenderFilteredLog()
                 {
+                    lastRenderFailedOnRichTextBox = false;
                     SetRedraw(false);
                     try
                     {
@@ -497,8 +504,17 @@ namespace OLock
                     }
                     catch (Exception ex)
                     {
-                        if (richLogBox != null && ContainsFileNotFoundException(ex))
-                            richTextBoxUnavailable = true;
+                        if (richLogBox != null)
+                        {
+                            lastRenderFailedOnRichTextBox = true;
+                            if (ContainsFileNotFoundException(ex))
+                                richTextBoxUnavailable = true;
+                            LogError("Log", $"RichTextBox render failed: {Describe(ex)}");
+                        }
+                        else
+                        {
+                            LogError("Log", $"Log viewer render failed: {Describe(ex)}");
+                        }
                         string errLine = $"Error: {ex.Message}";
                         currentFilteredText = errLine;
                         try
@@ -570,6 +586,18 @@ namespace OLock
                 };
 
                 ReloadFromDisk();
+                if (richLogBox != null && (richTextBoxUnavailable || lastRenderFailedOnRichTextBox))
+                {
+                    richTextBoxUnavailable = true;
+                    RichTextBox brokenRtb = richLogBox;
+                    richLogBox = null;
+                    unownedLogBox = null;
+                    try { brokenRtb.Dispose(); } catch { }
+
+                    viewerBox = CreatePlainTextBox();
+                    unownedLogBox = viewerBox;
+                    RenderFilteredLog();
+                }
                 form.Controls.Add(viewerBox);
                 unownedLogBox = null;
                 form.Controls.Add(toolPanel);
