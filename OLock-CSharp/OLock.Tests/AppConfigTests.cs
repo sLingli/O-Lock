@@ -1,27 +1,19 @@
 using System;
+using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using OLock;
 
 namespace OLock.Tests
 {
-    // 禁用 WinForms 在 xUnit 工作线程上自动安装无人泵消息的 WindowsFormsSynchronizationContext，
-    // 彻底杜绝跨用例因执行顺序不同导致的 async Task 死锁；需要真实 WinForms 消息泵的用例自行显式安装并恢复。
-    public sealed class GlobalStateFixture : IDisposable
+    // GlobalState 集合共享夹具占位：
+    // WindowsFormsSynchronizationContext.AutoInstall 在 .NET 8 中为 [ThreadStatic]，
+    // 不可在集合夹具构造/Dispose 中单线程或跨线程写回；该保护现已由程序集级 WinFormsSafeTestFramework
+    // 与 DisableWinFormsAutoInstallAttribute 在每条用例及 async 延续线程上逐线程安全接管。
+    public sealed class GlobalStateFixture
     {
-        private readonly bool prevAutoInstall;
-
-        public GlobalStateFixture()
-        {
-            prevAutoInstall = WindowsFormsSynchronizationContext.AutoInstall;
-            WindowsFormsSynchronizationContext.AutoInstall = false;
-        }
-
-        public void Dispose()
-        {
-            WindowsFormsSynchronizationContext.AutoInstall = prevAutoInstall;
-        }
     }
 
     // 涉及共享静态状态 (Program.config / Localization / Logging) 的测试类归入同一集合，避免 xUnit 跨类并发互相踩写
@@ -30,6 +22,7 @@ namespace OLock.Tests
 
     // 配置默认值、Normalize 钳制与旧版设置迁移的测试
     [Collection("GlobalState")]
+    [DisableWinFormsAutoInstall]
     public class AppConfigTests
     {
         [Theory]
@@ -325,5 +318,161 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public async Task WinFormsAutoInstallGuard_KeepsAutoInstallFalseAcrossAsyncThreadSwitchAndControlCreation()
+        {
+            Assert.True(WinFormsSafeTestFramework.IsActiveForTest);
+            Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+            Assert.False(SynchronizationContext.Current is WindowsFormsSynchronizationContext);
+
+            // 多次经过异步挂起与线程池唤醒，验证 async Task 切换工作线程后的延续仍禁用 AutoInstall
+            for (int i = 0; i < 8; i++)
+            {
+                await Task.Run(() => Thread.Sleep(1));
+                Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+                Assert.False(SynchronizationContext.Current is WindowsFormsSynchronizationContext);
+            }
+
+            // 在异步切线程后创建真实 WinForms 控件并触发句柄创建，绝不可自动安装无人泵的 WindowsFormsSynchronizationContext
+            using (var control = new Control())
+            {
+                _ = control.Handle;
+                Assert.False(SynchronizationContext.Current is WindowsFormsSynchronizationContext);
+            }
+
+            // 若上面误装了无人泵的 WindowsFormsSynchronizationContext，此处的 await 会永久死锁
+            await Task.Delay(5);
+            Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+        }
+
+        [Fact]
+        public void DisableWinFormsAutoInstallAttribute_SameThread_RestoresAutoInstallAndClearsStrayContext()
+        {
+            MethodInfo method = typeof(AppConfigTests).GetMethod(
+                nameof(DisableWinFormsAutoInstallAttribute_SameThread_RestoresAutoInstallAndClearsStrayContext))!;
+            var attr = new DisableWinFormsAutoInstallAttribute();
+            bool originalAutoInstall = WindowsFormsSynchronizationContext.AutoInstall;
+            SynchronizationContext? originalCtx = SynchronizationContext.Current;
+            try
+            {
+                // 分支 A：正常上下文下，Before 禁用 AutoInstall，After 恢复 AutoInstall 并清理用例泄漏的 WindowsFormsSynchronizationContext
+                var sentinelCtx = new SynchronizationContext();
+                WindowsFormsSynchronizationContext.AutoInstall = true;
+                SynchronizationContext.SetSynchronizationContext(sentinelCtx);
+
+                attr.Before(method);
+                Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+                Assert.Same(sentinelCtx, SynchronizationContext.Current);
+
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                Assert.IsType<WindowsFormsSynchronizationContext>(SynchronizationContext.Current);
+
+                attr.After(method);
+                Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
+                Assert.Same(sentinelCtx, SynchronizationContext.Current);
+
+                // 分支 B：若进入 Before 前已有残留 WindowsFormsSynchronizationContext，Before 立即清理且 After 不回填脏上下文
+                WindowsFormsSynchronizationContext.AutoInstall = true;
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+
+                attr.Before(method);
+                Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+                Assert.Null(SynchronizationContext.Current);
+
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                attr.After(method);
+                Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
+                Assert.Null(SynchronizationContext.Current);
+            }
+            finally
+            {
+                WindowsFormsSynchronizationContext.AutoInstall = originalAutoInstall;
+                SynchronizationContext.SetSynchronizationContext(originalCtx);
+            }
+        }
+
+        [Fact]
+        public void DisableWinFormsAutoInstallAttribute_CrossThreadAfter_DoesNotOverwriteOtherThreadAutoInstallAndClearsStrayContext()
+        {
+            MethodInfo method = typeof(AppConfigTests).GetMethod(
+                nameof(DisableWinFormsAutoInstallAttribute_CrossThreadAfter_DoesNotOverwriteOtherThreadAutoInstallAndClearsStrayContext))!;
+            var attr = new DisableWinFormsAutoInstallAttribute();
+            bool originalAutoInstall = WindowsFormsSynchronizationContext.AutoInstall;
+            SynchronizationContext? originalCtx = SynchronizationContext.Current;
+            int enterThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                WindowsFormsSynchronizationContext.AutoInstall = true;
+                attr.Before(method);
+                Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+
+                bool? otherThreadAutoInstallAfter = null;
+                SynchronizationContext? otherThreadCtxAfter = null;
+                int otherThreadId = -1;
+                Exception? threadFailure = null;
+
+                var otherThread = new Thread(() =>
+                {
+                    try
+                    {
+                        otherThreadId = Environment.CurrentManagedThreadId;
+                        WindowsFormsSynchronizationContext.AutoInstall = false;
+                        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+
+                        attr.After(method);
+
+                        otherThreadAutoInstallAfter = WindowsFormsSynchronizationContext.AutoInstall;
+                        otherThreadCtxAfter = SynchronizationContext.Current;
+                    }
+                    catch (Exception ex)
+                    {
+                        threadFailure = ex;
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(null);
+                    }
+                });
+                otherThread.IsBackground = true;
+                otherThread.Start();
+                Assert.True(otherThread.Join(TimeSpan.FromSeconds(5)));
+
+                Assert.Null(threadFailure);
+                Assert.NotEqual(enterThreadId, otherThreadId);
+                // 跨线程 After 不得把进入线程的 prevAutoInstall=true 写回另一条线程
+                Assert.False(otherThreadAutoInstallAfter);
+                // 但必须清除另一条线程上残留的 WindowsFormsSynchronizationContext
+                Assert.Null(otherThreadCtxAfter);
+            }
+            finally
+            {
+                WindowsFormsSynchronizationContext.AutoInstall = originalAutoInstall;
+                SynchronizationContext.SetSynchronizationContext(originalCtx);
+            }
+        }
+    }
+
+    // 验证未显式标注 [DisableWinFormsAutoInstall] 的测试类也受程序集级 WinFormsSafeTestFramework 自动保护
+    public class WinFormsSafeTestFrameworkAutomaticGuardTests
+    {
+        [Fact]
+        public async Task UnannotatedTestClass_AutomaticallyDisablesAutoInstallAcrossAsyncAwait()
+        {
+            Assert.True(WinFormsSafeTestFramework.IsActiveForTest);
+            Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+            Assert.False(SynchronizationContext.Current is WindowsFormsSynchronizationContext);
+
+            await Task.Run(() => Thread.Sleep(1));
+            Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+
+            using (var control = new Control())
+            {
+                _ = control.Handle;
+                Assert.False(SynchronizationContext.Current is WindowsFormsSynchronizationContext);
+            }
+
+            await Task.Delay(5);
+            Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+        }
     }
 }
