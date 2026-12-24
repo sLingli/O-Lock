@@ -710,14 +710,19 @@ namespace OLock.Tests
                 Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
                 File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Shutdown dispose test" });
 
+                // 先进入程序退出态（置位 Program.IsShuttingDown），再打开窗体后直接调用 viewer.Dispose()：
+                // 这样即使后续合并在 ShutdownForExit() 中接入 CloseActiveLogViewerForShutdown()，本用例仍独立验证
+                // LogViewerForm.Dispose(bool) 仅凭 Program.IsShuttingDown（suppressDisposeRethrow == false）即可抑制重抛。
+                Program.ShutdownForExit();
+                Assert.True(Program.IsShuttingDown);
+
                 Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.False(viewer.IsDisposed);
+                Assert.Same(viewer, Logging.ActiveLogViewerForTest);
+                Assert.False(Logging.RichTextBoxUnavailableForTest);
                 var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
                 var toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
                 Assert.NotEmpty(toolChildren);
-
-                // 进入程序退出态（模拟 Application.Exit 之前 Program.ShutdownForExit 已置位 IsShuttingDown）
-                Program.ShutdownForExit();
-                Assert.True(Program.IsShuttingDown);
 
                 // 退出期间即使 RichTextBox.Dispose() 抛出 FileNotFoundException，也不得向外重抛打断 Application.Exit()
                 Exception? disposeException = Record.Exception(() => viewer.Dispose());
