@@ -136,6 +136,13 @@ namespace OLock
                 }
                 finally
                 {
+                    // 若子控件（如 RichTextBox）在 base.Dispose(true) 中抛异常，WinForms 会中断释放流程而跳过 DestroyHandle()，
+                    // 留下未销毁的顶层原生 HWND（既会导致窗口残留、Application.OpenForms 滞留，也会在无消息泵线程引发跨线程 SendMessage 死锁）；
+                    // 在释放托管字体与工具条前先兜底销毁原生句柄。
+                    if (IsHandleCreated)
+                    {
+                        try { DestroyHandle(); } catch { }
+                    }
                     try { onDisposeFinally?.Invoke(); } catch { }
                     onChildDisposeError = null;
                     onDisposeFinally = null;

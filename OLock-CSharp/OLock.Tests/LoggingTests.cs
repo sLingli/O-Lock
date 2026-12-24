@@ -582,6 +582,7 @@ namespace OLock.Tests
 
                 Assert.IsType<FileNotFoundException>(capturedCloseException);
                 Assert.True(viewer.IsDisposed);
+                Assert.False(viewer.IsHandleCreated);
                 Assert.Null(Logging.ActiveLogViewerForTest);
                 Assert.True(Logging.RichTextBoxUnavailableForTest);
                 Assert.NotNull(capturedFont);
@@ -626,6 +627,7 @@ namespace OLock.Tests
 
                 Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 Assert.Throws<FileNotFoundException>(() => viewer.Dispose());
+                Assert.False(viewer.IsHandleCreated);
                 Assert.Null(Logging.ActiveLogViewerForTest);
                 Assert.True(Logging.RichTextBoxUnavailableForTest);
                 Assert.NotNull(capturedFont);
@@ -721,6 +723,7 @@ namespace OLock.Tests
                 Exception? disposeException = Record.Exception(() => viewer.Dispose());
                 Assert.Null(disposeException);
                 Assert.True(viewer.IsDisposed);
+                Assert.False(viewer.IsHandleCreated);
                 Assert.Null(Logging.ActiveLogViewerForTest);
                 Assert.True(Logging.RichTextBoxUnavailableForTest);
                 Assert.NotNull(capturedFont);
@@ -785,6 +788,7 @@ namespace OLock.Tests
 
                 Assert.Null(capturedThreadException);
                 Assert.True(viewer.IsDisposed);
+                Assert.False(viewer.IsHandleCreated);
                 Assert.Null(Logging.ActiveLogViewerForTest);
                 Assert.True(Logging.RichTextBoxUnavailableForTest);
                 Assert.NotNull(capturedFont);
@@ -1034,6 +1038,21 @@ namespace OLock.Tests
                 if (value)
                     throw new FileNotFoundException("Simulated show missing assembly", "System.Diagnostics.FileVersionInfo");
                 base.SetVisibleCore(value);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                try
+                {
+                    base.Dispose(disposing);
+                }
+                finally
+                {
+                    if (disposing && IsHandleCreated)
+                    {
+                        try { DestroyHandle(); } catch { }
+                    }
+                }
             }
         }
 
