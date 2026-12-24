@@ -97,10 +97,16 @@ namespace OLock.Tests
             Assert.False(Program.ContainsFileNotFoundException(null));
             Assert.False(Program.ContainsFileNotFoundException(new InvalidOperationException("other")));
             Assert.True(Program.ContainsFileNotFoundException(new FileNotFoundException("missing", "System.Diagnostics.FileVersionInfo")));
+            Assert.True(Program.ContainsFileNotFoundException(new DllNotFoundException("Unable to load DLL 'System.IO.Compression.Native'")));
+            Assert.True(Program.ContainsFileNotFoundException(new FileLoadException("Could not load file or assembly 'System.Text.Json'")));
             Assert.True(Program.ContainsFileNotFoundException(
                 new TargetInvocationException(new FileNotFoundException("missing", "System.Text.Encoding.CodePages"))));
             Assert.True(Program.ContainsFileNotFoundException(
+                new TargetInvocationException(new DllNotFoundException("missing native dll"))));
+            Assert.True(Program.ContainsFileNotFoundException(
                 new AggregateException(new InvalidOperationException("a"), new FileNotFoundException("missing"))));
+            Assert.True(Program.ContainsFileNotFoundException(
+                new AggregateException(new InvalidOperationException("a"), new FileLoadException("bad load"))));
         }
 
         [Fact]
@@ -125,8 +131,8 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -170,13 +176,13 @@ namespace OLock.Tests
             finally
             {
                 KillProcessIfAlive(spawnedPid);
+                Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.currentExecutablePathProvider = prevExeProvider;
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 TrayUI.DisposeTrayIcon();
                 testTimer.Stop();
@@ -200,8 +206,8 @@ namespace OLock.Tests
 
             try
             {
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
                 Program.monitor.ForceOnlineForDrill();
@@ -216,10 +222,10 @@ namespace OLock.Tests
             }
             finally
             {
+                Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.processStarter = prevStarter;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
             }
@@ -252,8 +258,8 @@ namespace OLock.Tests
                 originalPe[1] = 0x5A;
                 await File.WriteAllBytesAsync(fakeExe, originalPe);
 
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -310,11 +316,13 @@ namespace OLock.Tests
                 avLockStream?.Dispose();
                 avLockStream = null;
 
+                // await 之后延续线程可能切换，重新绑定当前测试线程为主 UI 线程
+                Program.BindCurrentThreadAsMainUiForTest();
                 Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
                 Assert.False(Program.TryRestartForRuntimeRefresh("guard-manual-recovery"));
                 Assert.Equal(0, starterCalls);
 
-                // 清除所有瞬态护栏后，单次重试配额尚未被消耗，本次应正常执行自重启
+                // 清除所有瞬态护栏后，重试配额尚未被消耗，本次应正常执行自重启
                 UpdateService.ResetRecoveryStateForTest();
                 Assert.True(Program.TryRestartForRuntimeRefresh("guards-cleared"));
                 Assert.Equal(1, starterCalls);
@@ -325,13 +333,13 @@ namespace OLock.Tests
                 avLockStream?.Dispose();
                 if (Program.DrillActive) Program.EndDrill(waitReconnect: false);
                 UpdateService.ResetRecoveryStateForTest();
+                Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.currentExecutablePathProvider = prevExeProvider;
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 testTimer.Stop();
                 Program.monitorTimer = prevTimer;
                 Program.monitor = prevMonitor;
@@ -362,8 +370,8 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -396,7 +404,7 @@ namespace OLock.Tests
                 Assert.NotNull(TrayUI.TrayIconForTest);
                 Assert.True(TrayUI.TrayIconForTest!.Visible);
 
-                // 二次尝试：受单进程仅尝试一次护栏保护，绝不重复拉起进程避免循环重启
+                // 二次尝试：冷却期内被熔断器拦截，绝不重复拉起进程避免循环重启
                 Assert.False(Program.TryRestartForRuntimeRefresh("second-attempt"));
                 Assert.Equal(1, starterCalls);
 
@@ -405,13 +413,13 @@ namespace OLock.Tests
             }
             finally
             {
+                Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.currentExecutablePathProvider = prevExeProvider;
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 TrayUI.DisposeTrayIcon();
                 testTimer.Stop();
                 Program.monitorTimer = prevTimer;
@@ -443,8 +451,8 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -480,13 +488,13 @@ namespace OLock.Tests
             }
             finally
             {
+                Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.currentExecutablePathProvider = prevExeProvider;
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
                 Logging.SwapLogFilePath(prevLogPath);
@@ -980,6 +988,8 @@ namespace OLock.Tests
                 Assert.Equal(0, starterCalls);
                 Assert.Equal(1, deferredCtx.PendingCount);
 
+                // await 之后模拟主 UI 线程消费投递队列
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
                 deferredCtx.FlushAll();
                 Assert.Equal(1, starterCalls);
                 Assert.Equal(1, exitCalls);
@@ -1042,6 +1052,341 @@ namespace OLock.Tests
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
                 Program.ResetShutdownStateForTest();
+            }
+        }
+
+        [Fact]
+        public void HandlePostStartupRuntimeHealthCheck_WhenStillUnhealthyAfterRuntimeRestart_PermanentlyTripsBreakerAndLogsError()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_h4_breaker_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_h4_breaker_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            long fakeNow = 10_000;
+            int starterCalls = 0;
+            int probeCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.runtimeRestartClockMs = () => fakeNow;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                // 非 --runtime-restart 启动不触发启动复检，也不消耗健康探针
+                Program.sharedRuntimeHealthProbe = () => { probeCalls++; return false; };
+                Assert.True(Program.HandlePostStartupRuntimeHealthCheck(new Program.StartupLaunchOptions { IsRuntimeRestart = false }));
+                Assert.Equal(0, probeCalls);
+                Assert.False(Program.IsRuntimeRestartPermanentlyTrippedForTest);
+
+                // --runtime-restart 且运行时健康 -> 返回 true 且不熔断
+                Program.sharedRuntimeHealthProbe = () => { probeCalls++; return true; };
+                Assert.True(Program.HandlePostStartupRuntimeHealthCheck(new Program.StartupLaunchOptions { IsRuntimeRestart = true }));
+                Assert.Equal(1, probeCalls);
+                Assert.False(Program.IsRuntimeRestartPermanentlyTrippedForTest);
+
+                // --runtime-restart 但运行时仍缺失 -> 返回 false、记录 [App] ERROR 并永久熔断
+                Program.sharedRuntimeHealthProbe = () => { probeCalls++; return false; };
+                Assert.False(Program.HandlePostStartupRuntimeHealthCheck(new Program.StartupLaunchOptions { IsRuntimeRestart = true }));
+                Assert.True(Program.IsRuntimeRestartPermanentlyTrippedForTest);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("[App]") && l.Contains(Program.RuntimeRestartArg));
+
+                // 即使推进时钟数小时，ScheduleRuntimeRefreshRestart 也不得向 UI 投递，TryRestartForRuntimeRefresh 也必须拒绝
+                fakeNow += (long)TimeSpan.FromHours(12).TotalMilliseconds;
+                var deferredCtx = new DeferredSyncContext();
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                int probesBeforeSchedule = probeCalls;
+                Program.ScheduleRuntimeRefreshRestart("S3 Resume after H4 trip");
+                Assert.Equal(probesBeforeSchedule, probeCalls);
+                Assert.Equal(0, deferredCtx.PendingCount);
+                Assert.False(Program.TryRestartForRuntimeRefresh("direct after H4 trip"));
+                Assert.Equal(0, starterCalls);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void RuntimeRestartBreaker_EnforcesCooldownShortCircuitsSchedulingAndCapsMaxRetries()
+        {
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m3_cooldown_{Guid.NewGuid():N}.exe");
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            long fakeNow = 100_000;
+            int starterCalls = 0;
+            int probeCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                var deferredCtx = new DeferredSyncContext();
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                Program.runtimeRestartClockMs = () => fakeNow;
+                Program.sharedRuntimeHealthProbe = () => { probeCalls++; return false; };
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.processStarter = _ => { starterCalls++; return null; }; // 模拟拉起失败
+
+                // 第 1 次失败：进入冷却期，随后 ScheduleRuntimeRefreshRestart 短路不投递也不探测
+                Assert.False(Program.TryRestartForRuntimeRefresh("attempt-1"));
+                Assert.Equal(1, starterCalls);
+
+                int probesBeforeCooldown = probeCalls;
+                fakeNow += (long)Program.RuntimeRestartCooldown.TotalMilliseconds - 1;
+                Program.ScheduleRuntimeRefreshRestart("during-cooldown");
+                Assert.Equal(probesBeforeCooldown, probeCalls);
+                Assert.Equal(0, deferredCtx.PendingCount);
+                Assert.False(Program.TryRestartForRuntimeRefresh("attempt-1-cooldown"));
+                Assert.Equal(1, starterCalls);
+
+                // 跨过冷却期后允许第 2 次、第 3 次重试
+                fakeNow += 1;
+                Program.ScheduleRuntimeRefreshRestart("after-cooldown-2");
+                Assert.Equal(1, deferredCtx.PendingCount);
+                deferredCtx.FlushAll();
+                Assert.Equal(2, starterCalls);
+
+                fakeNow += (long)Program.RuntimeRestartCooldown.TotalMilliseconds;
+                Assert.False(Program.TryRestartForRuntimeRefresh("attempt-3"));
+                Assert.Equal(3, starterCalls);
+
+                // 达到最大重试上限 (3 次) 后，即便跨过数小时也永久拦截且不投递 UI
+                fakeNow += (long)TimeSpan.FromHours(6).TotalMilliseconds;
+                int probesAfterCap = probeCalls;
+                Program.ScheduleRuntimeRefreshRestart("after-cap");
+                Assert.Equal(probesAfterCap, probeCalls);
+                Assert.Equal(0, deferredCtx.PendingCount);
+                Assert.False(Program.TryRestartForRuntimeRefresh("attempt-4"));
+                Assert.Equal(3, starterCalls);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void TryRestartForRuntimeRefresh_FailClosedWhenUiThreadUnboundOrNonUiThread_WithoutConsumingQuota()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_m3_uithread_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m3_uithread_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                // 场景 1: mainUiThreadId == -1（未绑定主 UI 线程）-> fail-closed 拒绝
+                Program.SetMainUiContextForTest(null);
+                Assert.False(Program.IsOnMainUiThread());
+                Assert.False(Program.TryRestartForRuntimeRefresh("unbound-ui-thread"));
+                Assert.Equal(0, starterCalls);
+
+                // 场景 2: 已绑定主 UI 线程，但从后台线程直接调用 -> 拒绝并记录日志
+                Program.BindCurrentThreadAsMainUiForTest();
+                Assert.True(Program.IsOnMainUiThread());
+                bool bgResult = RunOnDedicatedBackgroundThread(() => Program.TryRestartForRuntimeRefresh("bg-thread-direct"));
+                Assert.False(bgResult);
+                Assert.Equal(0, starterCalls);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("[App]") && l.Contains("not on the main UI thread"));
+
+                // 以上拒绝均未消耗熔断器配额，切回主 UI 线程仍可正常触发自重启
+                Assert.True(Program.TryRestartForRuntimeRefresh("ui-thread-allowed"));
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ProcessLifecycleGate_MakesUpdateActivityAndRuntimeRestartMutuallyExclusiveAndDoubleChecksBeforeShutdown()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_h1_gate_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_h1_gate_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                var deferredCtx = new DeferredSyncContext();
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                // 场景 1: 更新活动进行中（即便 IsApplyingUpdate 仍为 false）-> 运行时重启必须跳过且不投递 UI
+                Assert.True(Program.TryBeginUpdateActivity());
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Program.ScheduleRuntimeRefreshRestart("during-download");
+                Assert.Equal(0, deferredCtx.PendingCount);
+                Assert.False(Program.TryRestartForRuntimeRefresh("during-download"));
+                Assert.Equal(0, starterCalls);
+                Program.EndUpdateActivity();
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                // 场景 2: 运行时重启探测窗口 (RuntimeRestarting) 内，并发 TryBeginUpdateActivity 必须被拒绝；
+                // 且若探测期间外部将 UpdateForm.IsApplyingUpdate 置位，返回后二次校验必须中止关停
+                bool updateAllowedDuringProbe = true;
+                Program.processStarter = _ =>
+                {
+                    starterCalls++;
+                    Assert.Equal(Program.ProcessLifecycleState.RuntimeRestarting, Program.LifecycleState);
+                    updateAllowedDuringProbe = Program.TryBeginUpdateActivity();
+                    UpdateForm.NotifyApplyStateChanged(true);
+                    return Process.GetCurrentProcess();
+                };
+
+                try
+                {
+                    Assert.False(Program.TryRestartForRuntimeRefresh("probe-double-check"));
+                }
+                finally
+                {
+                    UpdateForm.NotifyApplyStateChanged(false);
+                }
+
+                Assert.False(updateAllowedDuringProbe);
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("Aborted runtime refresh shutdown"));
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void DescribeMonitorState_FormatsAllStatesIncludingConfirmTicksProgress()
+        {
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+
+            try
+            {
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+
+                // WaitingForApp
+                Program.monitor.ResetToWaiting();
+                Assert.Equal("WaitingForApp", Program.DescribeMonitorState());
+
+                // Warmup without confirm & with confirm Y/4
+                Program.monitor.StartWarmup();
+                Program.monitor.WarmupRemaining = 25;
+                Program.monitor.ConnectConfirmCount = 0;
+                Assert.Equal("Warmup(25s)", Program.DescribeMonitorState());
+
+                Program.monitor.ConnectConfirmCount = 2;
+                Assert.Equal($"Warmup(25s, confirm 2/{MonitorStateMachine.RequiredConfirmTicks})", Program.DescribeMonitorState());
+
+                // WaitReconnectAfterDrill without confirm & with confirm Y/4
+                Program.monitor.EnterPostDrillWaitReconnect();
+                Assert.Equal("WaitReconnectAfterDrill", Program.DescribeMonitorState());
+
+                Program.monitor.ConnectConfirmCount = 3;
+                Assert.Equal($"WaitReconnectAfterDrill(confirm 3/{MonitorStateMachine.RequiredConfirmTicks})", Program.DescribeMonitorState());
+
+                // Online
+                Program.monitor.ForceOnlineForDrill();
+                Assert.Equal("Online", Program.DescribeMonitorState());
+
+                // Offline
+                Program.monitor.IsOnline = false;
+                Program.monitor.OfflineSeconds = 5;
+                Assert.Equal("Offline(5s)", Program.DescribeMonitorState());
+            }
+            finally
+            {
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
             }
         }
 

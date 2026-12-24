@@ -124,6 +124,7 @@ namespace OLock.Tests
             using var testTimer = new System.Windows.Forms.Timer();
             try
             {
+                Program.BindCurrentThreadAsMainUiForTest();
                 Program.ResetShutdownStateForTest();
                 Program.ResetTickStateForTest();
                 Localization.currentLang = "en";
@@ -165,6 +166,7 @@ namespace OLock.Tests
             {
                 if (Program.DrillActive) Program.EndDrill(waitReconnect: false);
                 testTimer.Stop();
+                Program.SetMainUiContextForTest(null);
                 Program.ResetTickStateForTest();
                 Program.ResetShutdownStateForTest();
                 Program.monitorFactsProvider = prevFacts;
@@ -425,6 +427,7 @@ namespace OLock.Tests
                 inFlightTick = Program.TickCoreAsync();
 
                 // 在途检测尚未返回时发生 S3 唤醒，推进 monitorGeneration 并复位回等待态
+                Program.BindCurrentThreadAsMainUiForTest();
                 Program.OnPowerModeChanged(null!, new PowerModeChangedEventArgs(PowerModes.Resume));
                 Assert.True(Program.monitor.IsWaitingForApp);
 
@@ -442,6 +445,7 @@ namespace OLock.Tests
                 {
                     try { await inFlightTick.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
                 }
+                Program.SetMainUiContextForTest(null);
                 Program.ResetTickStateForTest();
                 Program.ResetShutdownStateForTest();
                 Program.monitorFactsProvider = prevFacts;

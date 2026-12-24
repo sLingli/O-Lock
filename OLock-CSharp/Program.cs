@@ -44,19 +44,98 @@ namespace OLock
 
         // ==================== 断开测试（由连接测试窗口驱动） ====================
 
+        // 进程级统一生命周期状态：保证自更新、运行时自重启与退出流程互斥
+        internal enum ProcessLifecycleState
+        {
+            Idle = 0,
+            Updating = 1,
+            RuntimeRestarting = 2,
+            ShuttingDown = 3
+        }
+
+        private static readonly object lifecycleGate = new object();
+        private static ProcessLifecycleState lifecycleState = ProcessLifecycleState.Idle;
+        private static int activeUpdateCount;
+
         // 断开测试进行中标志；DrillReported 在模拟执行器被调用时触发（UI 线程），供测试窗口展示报告
-        internal static bool DrillActive { get; private set; }
-        internal static bool IsShuttingDown { get; private set; }
+        private static volatile bool drillActive;
+        private static volatile bool isShuttingDown;
+        internal static bool DrillActive => drillActive;
+        internal static bool IsShuttingDown => isShuttingDown;
         internal static event Action<string>? DrillReported;
 
-        internal static void ResetShutdownStateForTest() => IsShuttingDown = false;
+        internal static ProcessLifecycleState LifecycleState
+        {
+            get { lock (lifecycleGate) return lifecycleState; }
+        }
+
+        internal static bool IsUpdateActive
+        {
+            get { lock (lifecycleGate) return activeUpdateCount > 0 || lifecycleState == ProcessLifecycleState.Updating; }
+        }
+
+        internal static bool IsRuntimeRestartPermanentlyTrippedForTest
+        {
+            get { lock (lifecycleGate) return runtimeRestartPermanentlyTripped; }
+        }
+
+        internal static bool TryBeginUpdateActivity()
+        {
+            lock (lifecycleGate)
+            {
+                if (isShuttingDown
+                    || lifecycleState == ProcessLifecycleState.RuntimeRestarting
+                    || lifecycleState == ProcessLifecycleState.ShuttingDown)
+                {
+                    return false;
+                }
+                lifecycleState = ProcessLifecycleState.Updating;
+                activeUpdateCount++;
+                return true;
+            }
+        }
+
+        internal static void EndUpdateActivity()
+        {
+            lock (lifecycleGate)
+            {
+                if (activeUpdateCount > 0)
+                    activeUpdateCount--;
+                if (activeUpdateCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
+                    lifecycleState = ProcessLifecycleState.Idle;
+            }
+        }
+
+        internal static void ResetShutdownStateForTest()
+        {
+            lock (lifecycleGate)
+            {
+                isShuttingDown = false;
+                if (lifecycleState == ProcessLifecycleState.ShuttingDown)
+                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+            }
+        }
+
+        internal static void ResetLifecycleStateForTest()
+        {
+            lock (lifecycleGate)
+            {
+                lifecycleState = ProcessLifecycleState.Idle;
+                activeUpdateCount = 0;
+                isShuttingDown = false;
+                runtimeRestartPermanentlyTripped = false;
+                runtimeRestartAttemptCount = 0;
+                lastRuntimeRestartAttemptTickMs = null;
+            }
+            runtimeRestartClockMs = () => Environment.TickCount64;
+        }
 
         // 开始断开测试：暂停自动监控，锁屏/睡眠切换为模拟执行，并将状态机强制对齐为在线监控态。
         // 测试期间由测试窗口的定时器作为唯一驱动源 await TickCoreAsync()，杜绝双重 Tick。
         internal static void StartDrill()
         {
-            if (DrillActive) return;
-            DrillActive = true;
+            if (drillActive) return;
+            drillActive = true;
             monitorTimer?.Stop();
             monitorGeneration++;
             lockExecutor = new DryRunLockExecutor(msg =>
@@ -73,8 +152,8 @@ namespace OLock
         // 若因离线触发模拟锁屏而结束，进入等待手机重连的安全态，防止测完后未重连被真睡眠/真锁屏。
         internal static void EndDrill(bool waitReconnect = true)
         {
-            if (!DrillActive) return;
-            DrillActive = false;
+            if (!drillActive) return;
+            drillActive = false;
             monitorGeneration++;
             lockExecutor = realExecutor;
             if (!monitor.IsOnline)
@@ -135,9 +214,27 @@ namespace OLock
         internal static Func<bool> screenLockedProvider = IsScreenLocked;
         internal static Func<bool> sharedRuntimeHealthProbe = IsSharedRuntimeHealthy;
         internal static Func<string?> currentExecutablePathProvider = UpdateService.GetCurrentExecutablePath;
-        private static int runtimeRestartAttempted = 0;
 
-        internal static void ResetRuntimeRestartStateForTest() => Interlocked.Exchange(ref runtimeRestartAttempted, 0);
+        // 运行时自重启熔断器：失败后进入冷却期且单进程最多重试 3 次；若 --runtime-restart 启动后仍不健康则永久熔断
+        internal const int MaxRuntimeRestartAttempts = 3;
+        internal static readonly TimeSpan RuntimeRestartCooldown = TimeSpan.FromMinutes(5);
+        internal static Func<long> runtimeRestartClockMs = () => Environment.TickCount64;
+        private static bool runtimeRestartPermanentlyTripped;
+        private static int runtimeRestartAttemptCount;
+        private static long? lastRuntimeRestartAttemptTickMs;
+
+        internal static void ResetRuntimeRestartStateForTest()
+        {
+            lock (lifecycleGate)
+            {
+                runtimeRestartPermanentlyTripped = false;
+                runtimeRestartAttemptCount = 0;
+                lastRuntimeRestartAttemptTickMs = null;
+                if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
+                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+            }
+            runtimeRestartClockMs = () => Environment.TickCount64;
+        }
 
         internal static void SetMainUiContextForTest(SynchronizationContext? ctx, int? uiThreadId = null)
         {
@@ -147,10 +244,13 @@ namespace OLock
             mainUiContext = ctx;
         }
 
-        private static bool IsOnMainUiThread()
+        internal static void BindCurrentThreadAsMainUiForTest(SynchronizationContext? ctx = null)
+            => SetMainUiContextForTest(ctx, Environment.CurrentManagedThreadId);
+
+        internal static bool IsOnMainUiThread()
         {
             int uiThreadId = Volatile.Read(ref mainUiThreadId);
-            return uiThreadId == -1 || Environment.CurrentManagedThreadId == uiThreadId;
+            return uiThreadId != -1 && Environment.CurrentManagedThreadId == uiThreadId;
         }
 
         internal static void ResetTickStateForTest()
@@ -162,7 +262,7 @@ namespace OLock
         }
 
         // 状态机当前状态的英文描述 (心跳日志用)
-        private static string DescribeMonitorState()
+        internal static string DescribeMonitorState()
         {
             if (monitor.IsWaitingForApp) return "WaitingForApp";
             if (monitor.WaitReconnectAfterDrill)
@@ -186,6 +286,9 @@ namespace OLock
         [STAThread]
         private static void Main(string[] args)
         {
+            // 启动第一时间记录主 UI 线程 ID，使 IsOnMainUiThread() 始终 fail-closed 且主线程自身在消息循环前也可识别
+            Volatile.Write(ref mainUiThreadId, Environment.CurrentManagedThreadId);
+
             InitLogger();
 
             // 全局异常兜底：任何未捕获异常都写入日志，避免静默崩溃无迹可查
@@ -238,7 +341,10 @@ namespace OLock
             if (launchOptions.IsUpdatedRestart)
                 LogInfo("Update", $"Restarted into updated version v{AppVersion}");
             else if (launchOptions.IsRuntimeRestart)
+            {
                 LogInfo("App", $"Restarted onto refreshed .NET runtime ({Environment.Version})");
+                HandlePostStartupRuntimeHealthCheck(launchOptions);
+            }
 
             LogInfo("App", $"{APP_NAME} v{Application.ProductVersion} started, process: {config.AppProcessName}, language: {currentLang}");
             LogInfo("App", $"Settings loaded - AutoSleep: {autoSleep}, AutoScreenOff: {autoScreenOff}");
@@ -383,6 +489,60 @@ namespace OLock
             }
         }
 
+        // 启动后健康复检：若由 --runtime-restart 拉起的新进程仍检测到共享运行时缺失（如 .deps.json 权限不可读），
+        // 立即永久熔断本进程内的自动运行时重启，杜绝跨进程无限重启循环。
+        internal static bool HandlePostStartupRuntimeHealthCheck(StartupLaunchOptions launchOptions)
+        {
+            if (!launchOptions.IsRuntimeRestart)
+                return true;
+
+            if (sharedRuntimeHealthProbe())
+                return true;
+
+            lock (lifecycleGate)
+            {
+                runtimeRestartPermanentlyTripped = true;
+            }
+
+            LogError("App", $"Shared .NET runtime is still unhealthy immediately after {RuntimeRestartArg} ({Environment.Version}); disabling further automatic runtime restarts in this process to prevent a restart loop");
+            return false;
+        }
+
+        private static bool IsRuntimeRestartBlockedLocked(long nowMs)
+        {
+            if (runtimeRestartPermanentlyTripped)
+                return true;
+            if (runtimeRestartAttemptCount >= MaxRuntimeRestartAttempts)
+                return true;
+            if (lastRuntimeRestartAttemptTickMs.HasValue &&
+                nowMs - lastRuntimeRestartAttemptTickMs.Value < (long)RuntimeRestartCooldown.TotalMilliseconds)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool CanScheduleRuntimeRestart()
+        {
+            if (isShuttingDown || drillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+                return false;
+
+            long nowMs = runtimeRestartClockMs();
+            lock (lifecycleGate)
+            {
+                if (isShuttingDown
+                    || lifecycleState != ProcessLifecycleState.Idle
+                    || activeUpdateCount > 0
+                    || UpdateForm.IsApplyingUpdate)
+                {
+                    return false;
+                }
+                if (IsRuntimeRestartBlockedLocked(nowMs))
+                    return false;
+            }
+            return true;
+        }
+
         internal static bool ContainsFileNotFoundException(Exception? ex)
         {
             if (ex == null)
@@ -394,7 +554,7 @@ namespace OLock
             while (pending.Count > 0 && visited++ < 32)
             {
                 var current = pending.Dequeue();
-                if (current is FileNotFoundException)
+                if (current is FileNotFoundException or DllNotFoundException or FileLoadException)
                     return true;
 
                 if (current is AggregateException agg)
@@ -415,7 +575,7 @@ namespace OLock
 
         internal static void ScheduleRuntimeRefreshRestart(string reason, bool allowDirectFallbackWhenNoUiContext = true)
         {
-            if (IsShuttingDown || DrillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+            if (!CanScheduleRuntimeRestart())
                 return;
 
             if (sharedRuntimeHealthProbe())
@@ -609,7 +769,11 @@ namespace OLock
 
         internal static void ShutdownForExit()
         {
-            IsShuttingDown = true;
+            lock (lifecycleGate)
+            {
+                isShuttingDown = true;
+                lifecycleState = ProcessLifecycleState.ShuttingDown;
+            }
             monitorGeneration++;
             CancelStartupUpdateCheck();
             if (DrillActive)
@@ -694,26 +858,67 @@ namespace OLock
 
         internal static bool TryRestartForRuntimeRefresh(string reason)
         {
-            if (IsShuttingDown || DrillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+            if (isShuttingDown || drillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
                 return false;
+
+            if (!IsOnMainUiThread())
+            {
+                LogError("App", $"Skipped runtime refresh restart ({reason}) because caller is not on the main UI thread");
+                return false;
+            }
 
             if (sharedRuntimeHealthProbe())
                 return false;
 
-            if (Interlocked.CompareExchange(ref runtimeRestartAttempted, 1, 0) != 0)
-                return false;
+            long attemptStartMs = runtimeRestartClockMs();
+            lock (lifecycleGate)
+            {
+                if (isShuttingDown
+                    || drillActive
+                    || UpdateForm.IsApplyingUpdate
+                    || UpdateService.PendingManualRecovery
+                    || lifecycleState != ProcessLifecycleState.Idle
+                    || activeUpdateCount > 0
+                    || IsRuntimeRestartBlockedLocked(attemptStartMs))
+                {
+                    return false;
+                }
+                lifecycleState = ProcessLifecycleState.RuntimeRestarting;
+            }
 
+            bool committedToShutdown = false;
             try
             {
                 string? exePath = currentExecutablePathProvider();
                 if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
                 {
                     LogError("App", $"Shared .NET runtime files missing ({reason}), but current executable path is unavailable for self-restart");
+                    RecordRuntimeRestartFailure();
                     return false;
                 }
 
                 LogInfo("App", $"Shared .NET runtime files missing ({reason}), restarting onto current runtime: {exePath}");
                 LaunchAndProbeReplacementProcess(exePath, RuntimeRestartArg, "Runtime-refreshed executable");
+
+                // 400ms 探测返回后再次原子校验生命周期与自更新状态，杜绝探测窗口内被并发更新打断或误杀
+                lock (lifecycleGate)
+                {
+                    if (lifecycleState != ProcessLifecycleState.RuntimeRestarting
+                        || isShuttingDown
+                        || activeUpdateCount > 0
+                        || UpdateForm.IsApplyingUpdate
+                        || UpdateService.PendingManualRecovery)
+                    {
+                        LogError("App", $"Aborted runtime refresh shutdown ({reason}) because lifecycle or update state changed during startup probe");
+                        if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
+                            lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+                        return false;
+                    }
+                    lifecycleState = ProcessLifecycleState.ShuttingDown;
+                    isShuttingDown = true;
+                    committedToShutdown = true;
+                }
+
                 ShutdownForExit();
                 ReleaseSingleInstanceMutex();
                 exitForUpdateAction();
@@ -722,7 +927,21 @@ namespace OLock
             catch (Exception ex)
             {
                 LogError("App", $"Failed to self-restart for runtime refresh ({reason}): {Describe(ex)}");
+                if (!committedToShutdown)
+                    RecordRuntimeRestartFailure();
                 return false;
+            }
+        }
+
+        private static void RecordRuntimeRestartFailure()
+        {
+            long nowMs = runtimeRestartClockMs();
+            lock (lifecycleGate)
+            {
+                runtimeRestartAttemptCount++;
+                lastRuntimeRestartAttemptTickMs = nowMs;
+                if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
+                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
             }
         }
 
