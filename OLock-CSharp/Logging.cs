@@ -26,6 +26,10 @@ namespace OLock
     // 格式: [时间戳] LEVEL: [组件] 消息 (源码位置，仅 ERROR)
     internal static class Logging
     {
+        private const int DefaultLogRetentionDays = 7;
+        private const int MinLogRetentionDays = 1;
+        private const int MaxLogRetentionDays = 365;
+
         private static readonly object logLock = new object();
         private static string? logFilePath;
         private static DateTime lastCleanupDate = DateTime.MinValue; // 上次日志清理的日期
@@ -259,7 +263,11 @@ namespace OLock
                     if (logFilePath == null || !File.Exists(logFilePath))
                         return;
 
-                    int retentionDays = config.LogRetentionDays;
+                    int retentionDays = config?.LogRetentionDays ?? DefaultLogRetentionDays;
+                    if (retentionDays < MinLogRetentionDays)
+                        retentionDays = DefaultLogRetentionDays;
+                    else if (retentionDays > MaxLogRetentionDays)
+                        retentionDays = MaxLogRetentionDays;
                     var cutoff = DateTime.Now.AddDays(-retentionDays);
                     string[] lines = File.ReadAllLines(logFilePath);
                     List<string> kept = FilterLines(lines, cutoff);
@@ -286,15 +294,25 @@ namespace OLock
             CleanupExpiredEntries();
         }
 
-        // 过滤日志行：解析得出时间戳且早于 cutoff 的行被丢弃，解析不出的行保留
+        // 过滤日志行：解析得出时间戳且早于 cutoff 的行被丢弃；
+        // 紧随带时间戳条目的续行（如 Describe(ex) 输出的异常堆栈）继承所属条目的保留/丢弃决策；
+        // 无前导时间戳条目的残行保守保留。
         internal static List<string> FilterLines(IEnumerable<string> lines, DateTime cutoff)
         {
             var kept = new List<string>();
+            bool keepContinuation = true;
             foreach (var line in lines)
             {
-                if (TryParseTimestamp(line, out DateTime ts) && ts < cutoff)
-                    continue;
-                kept.Add(line);
+                if (TryParseTimestamp(line, out DateTime ts))
+                {
+                    keepContinuation = ts >= cutoff;
+                    if (keepContinuation)
+                        kept.Add(line);
+                }
+                else if (keepContinuation)
+                {
+                    kept.Add(line);
+                }
             }
             return kept;
         }
@@ -453,9 +471,9 @@ namespace OLock
                         SendMessage(viewerBox.Handle, WM_SETREDRAW, enable ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
                 }
 
-                void AppendRichLine(RichTextBox rtbTarget, string line)
+                void AppendRichLine(RichTextBox rtbTarget, string line, LogLevel level)
                 {
-                    var color = ParseLevel(line) switch
+                    var color = level switch
                     {
                         LogLevel.Error => Color.Firebrick,
                         LogLevel.Debug => Color.Gray,
@@ -484,15 +502,60 @@ namespace OLock
                         if (richLogBox != null)
                             richLogBox.Clear();
 
-                        foreach (var line in sourceLines)
+                        // 将带时间戳的日志行与其紧随的无时间戳续行（如异常堆栈）视为同一逻辑条目，
+                        // 使续行继承父条目的日志级别、着色与关键字匹配，避免在「仅 ERROR」「INFO 及以上」下丢失堆栈。
+                        int i = 0;
+                        while (i < sourceLines.Length)
                         {
-                            var level = ParseLevel(line);
-                            if (levelFilter == 2 && level != LogLevel.Error) continue;
-                            if (levelFilter == 1 && level == LogLevel.Debug) continue;
-                            if (needle.Length > 0 && !line.Contains(needle, StringComparison.OrdinalIgnoreCase)) continue;
-                            if (richLogBox != null)
-                                AppendRichLine(richLogBox, line);
-                            sb.AppendLine(line);
+                            string head = sourceLines[i];
+                            bool isTimestampedEntry = TryParseTimestamp(head, out _);
+                            LogLevel entryLevel = ParseLevel(head);
+
+                            int end = i + 1;
+                            if (isTimestampedEntry)
+                            {
+                                while (end < sourceLines.Length
+                                    && !TryParseTimestamp(sourceLines[end], out _)
+                                    && ParseLevel(sourceLines[end]) == LogLevel.Unknown)
+                                {
+                                    end++;
+                                }
+                            }
+
+                            bool levelMatches = levelFilter switch
+                            {
+                                2 => entryLevel == LogLevel.Error,
+                                1 => entryLevel != LogLevel.Debug,
+                                _ => true
+                            };
+
+                            if (levelMatches)
+                            {
+                                bool keywordMatches = needle.Length == 0;
+                                if (!keywordMatches)
+                                {
+                                    for (int j = i; j < end; j++)
+                                    {
+                                        if (sourceLines[j].Contains(needle, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            keywordMatches = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if (keywordMatches)
+                                {
+                                    for (int j = i; j < end; j++)
+                                    {
+                                        if (richLogBox != null)
+                                            AppendRichLine(richLogBox, sourceLines[j], entryLevel);
+                                        sb.AppendLine(sourceLines[j]);
+                                    }
+                                }
+                            }
+
+                            i = end;
                         }
                         currentFilteredText = sb.ToString();
                         if (richLogBox == null)
@@ -520,7 +583,7 @@ namespace OLock
                         try
                         {
                             if (richLogBox != null)
-                                AppendRichLine(richLogBox, errLine);
+                                AppendRichLine(richLogBox, errLine, LogLevel.Error);
                             else
                                 viewerBox.Text = errLine;
                         }

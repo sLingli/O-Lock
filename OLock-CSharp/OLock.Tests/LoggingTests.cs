@@ -51,6 +51,101 @@ namespace OLock.Tests
             Assert.Empty(kept);
         }
 
+        [Fact]
+        public void FilterLines_MultiLineStackTraces_FollowParentTimestampDecision()
+        {
+            string[] lines =
+            {
+                "Orphan rotation fragment at file head",
+                "[2026-09-01 08:00:00] ERROR: [App] Expired boom: System.InvalidOperationException: old",
+                "   at OLock.OldClass.OldMethod() in OldClass.cs:42",
+                "   at OLock.Program.Main() (Program.cs:10)",
+                "[2026-09-13 10:00:00] ERROR: [App] Fresh boom: System.IO.IOException: new",
+                "   at OLock.NewClass.NewMethod() in NewClass.cs:99",
+                "   at OLock.Program.TickCoreAsync() (Program.cs:420)"
+            };
+
+            var kept = Logging.FilterLines(lines, new DateTime(2026, 9, 10, 0, 0, 0));
+
+            Assert.Equal(4, kept.Count);
+            Assert.Contains(kept, l => l.Contains("Orphan rotation fragment at file head"));
+            Assert.DoesNotContain(kept, l => l.Contains("Expired boom"));
+            Assert.DoesNotContain(kept, l => l.Contains("OldMethod"));
+            Assert.DoesNotContain(kept, l => l.Contains("Program.Main"));
+            Assert.Contains(kept, l => l.Contains("Fresh boom"));
+            Assert.Contains(kept, l => l.Contains("NewMethod"));
+            Assert.Contains(kept, l => l.Contains("TickCoreAsync"));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-5)]
+        public void CleanupExpiredEntries_WithNonPositiveRetentionDays_ClampsToDefaultAndKeepsRecentLogs(int invalidRetentionDays)
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_cleanup_invalid_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevPath = Logging.SwapLogFilePath(tempLog);
+            try
+            {
+                string expiredStamp = DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss");
+                string twoDaysAgoStamp = DateTime.Now.AddDays(-2).ToString("yyyy-MM-dd HH:mm:ss");
+                string freshStamp = RecentStamp(-5);
+
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{expiredStamp}] INFO: [Test] Expired 20d entry",
+                    $"[{twoDaysAgoStamp}] INFO: [Test] Recent 2d entry",
+                    $"[{freshStamp}] ERROR: [Test] Fresh entry"
+                });
+
+                Program.config = new AppConfig { LogRetentionDays = invalidRetentionDays };
+                Logging.CleanupExpiredEntries();
+
+                string[] finalLines = Logging.ReadLogSnapshotLines();
+                Assert.DoesNotContain(finalLines, l => l.Contains("Expired 20d entry"));
+                Assert.Contains(finalLines, l => l.Contains("Recent 2d entry"));
+                Assert.Contains(finalLines, l => l.Contains("Fresh entry"));
+            }
+            finally
+            {
+                Logging.SwapLogFilePath(prevPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CleanupExpiredEntries_WithOversizedRetentionDays_ClampsToMaxWithoutThrowing()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_cleanup_max_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevPath = Logging.SwapLogFilePath(tempLog);
+            try
+            {
+                string veryOldStamp = DateTime.Now.AddDays(-400).ToString("yyyy-MM-dd HH:mm:ss");
+                string keptStamp = DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss");
+
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{veryOldStamp}] INFO: [Test] Expired 400d entry",
+                    $"[{keptStamp}] INFO: [Test] Retained 20d entry"
+                });
+
+                Program.config = new AppConfig { LogRetentionDays = 999999 };
+                Logging.CleanupExpiredEntries();
+
+                string[] finalLines = Logging.ReadLogSnapshotLines();
+                Assert.DoesNotContain(finalLines, l => l.Contains("Expired 400d entry"));
+                Assert.Contains(finalLines, l => l.Contains("Retained 20d entry"));
+            }
+            finally
+            {
+                Logging.SwapLogFilePath(prevPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
         [Theory]
         [InlineData("[2026-09-23 11:07:50] INFO: [Monitor] Phone online", "Info")]
         [InlineData("[2026-09-23 11:07:58] ERROR: [Network] Call failed (TcpConnectionChecker.cs:108)", "Error")]
@@ -830,6 +925,95 @@ namespace OLock.Tests
                 levelCombo.SelectedIndex = 2; // 仅 ERROR
                 Assert.DoesNotContain("Render-fallback info", plainBox.Text);
                 Assert.Contains("Render-fallback error", plainBox.Text);
+            }
+            finally
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ShowLogViewer_MultiLineExceptionStackTraces_FollowParentLevelInFiltersAndSearch(bool useRichTextBox)
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_multiline_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            try
+            {
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => useRichTextBox;
+
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{RecentStamp(-20)}] DEBUG: [Net] Verbose dump header",
+                    "   debug continuation payload",
+                    $"[{RecentStamp(-15)}] INFO: [Monitor] Normal info header",
+                    "   info continuation payload",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Unhandled boom: System.IO.FileNotFoundException: missing dll",
+                    "   at System.Windows.Forms.RichTextBox.get_CreateParams()",
+                    "   at OLock.Logging.ShowLogViewerCore() (Logging.cs:360)"
+                });
+
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                TextBoxBase logBox = useRichTextBox
+                    ? viewer.Controls.OfType<RichTextBox>().Single()
+                    : viewer.Controls.OfType<TextBox>().Single();
+
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var levelCombo = toolPanel.Controls.OfType<ComboBox>().Single();
+                var searchBox = toolPanel.Controls.OfType<TextBox>().Single();
+
+                // 级别 0 (全部)：所有条目及续行均可见
+                Assert.Contains("debug continuation payload", logBox.Text);
+                Assert.Contains("info continuation payload", logBox.Text);
+                Assert.Contains("get_CreateParams", logBox.Text);
+
+                // 级别 1 (INFO 及以上)：DEBUG 及其续行一起隐藏，INFO/ERROR 及其续行保留
+                levelCombo.SelectedIndex = 1;
+                Assert.DoesNotContain("Verbose dump header", logBox.Text);
+                Assert.DoesNotContain("debug continuation payload", logBox.Text);
+                Assert.Contains("Normal info header", logBox.Text);
+                Assert.Contains("info continuation payload", logBox.Text);
+                Assert.Contains("Unhandled boom", logBox.Text);
+                Assert.Contains("get_CreateParams", logBox.Text);
+                Assert.Contains("ShowLogViewerCore", logBox.Text);
+
+                // 级别 2 (仅 ERROR)：ERROR 头与完整堆栈续行均保留，INFO/DEBUG 及续行隐藏
+                levelCombo.SelectedIndex = 2;
+                Assert.DoesNotContain("Normal info header", logBox.Text);
+                Assert.DoesNotContain("info continuation payload", logBox.Text);
+                Assert.Contains("Unhandled boom", logBox.Text);
+                Assert.Contains("get_CreateParams", logBox.Text);
+                Assert.Contains("ShowLogViewerCore", logBox.Text);
+
+                // RichTextBox 下验证堆栈续行继承了 ERROR 的 Firebrick 着色
+                if (logBox is RichTextBox rtb)
+                {
+                    int stackIdx = rtb.Text.IndexOf("get_CreateParams", StringComparison.Ordinal);
+                    Assert.True(stackIdx >= 0);
+                    rtb.Select(stackIdx, 1);
+                    Assert.Equal(Color.Firebrick.ToArgb(), rtb.SelectionColor.ToArgb());
+                }
+
+                // 关键字命中堆栈帧时，整条 ERROR（含首行时间戳与消息）一起展示
+                searchBox.Text = "get_CreateParams";
+                Assert.Contains("Unhandled boom", logBox.Text);
+                Assert.Contains("get_CreateParams", logBox.Text);
+                Assert.Contains("ShowLogViewerCore", logBox.Text);
+
+                // 关键字命中 ERROR 首行时，后续堆栈帧也随父条目一并展示
+                searchBox.Text = "Unhandled boom";
+                Assert.Contains("Unhandled boom", logBox.Text);
+                Assert.Contains("get_CreateParams", logBox.Text);
+                Assert.Contains("ShowLogViewerCore", logBox.Text);
             }
             finally
             {
