@@ -13,6 +13,9 @@ namespace OLock.Tests
     [Collection("GlobalState")]
     public class LoggingTests
     {
+        private static string RecentStamp(int secondsOffset = 0)
+            => DateTime.Now.AddSeconds(secondsOffset).ToString("yyyy-MM-dd HH:mm:ss");
+
         [Fact]
         public void FilterLines_DropsEntriesOlderThanCutoff()
         {
@@ -114,11 +117,13 @@ namespace OLock.Tests
         public void ShowLogViewer_EnforcesSingleInstanceAndDisposesFontOnDisposed()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_single_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             Font? capturedFont = null;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.logFontFactory = () =>
@@ -128,8 +133,8 @@ namespace OLock.Tests
                 };
                 File.WriteAllLines(tempLog, new[]
                 {
-                    "[2026-12-06 15:41:09] INFO: [App] Hello viewer",
-                    "[2026-12-06 15:41:10] ERROR: [App] Sample error"
+                    $"[{RecentStamp(-10)}] INFO: [App] Hello viewer",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Sample error"
                 });
 
                 Form first = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
@@ -157,6 +162,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -165,19 +171,21 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenRuntimeUnhealthy_SkipsRichTextBoxAndUsesFunctionalTextBoxFallback()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_fallback_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             int rtbFactoryCalls = 0;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
                 Logging.richTextBoxFactory = () => { rtbFactoryCalls++; return new RichTextBox(); };
                 File.WriteAllLines(tempLog, new[]
                 {
-                    "[2026-12-06 15:41:00] DEBUG: [Monitor] Debug line",
-                    "[2026-12-06 15:41:05] INFO: [Monitor] Info line alpha",
-                    "[2026-12-06 15:41:09] ERROR: [App] Error line beta"
+                    $"[{RecentStamp(-15)}] DEBUG: [Monitor] Debug line",
+                    $"[{RecentStamp(-10)}] INFO: [Monitor] Info line alpha",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Error line beta"
                 });
 
                 using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
@@ -216,6 +224,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -224,11 +233,13 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenRichTextBoxThrows_LatchesUnavailableToPreventSecondClickCrash()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_latch_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             int rtbFactoryCalls = 0;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.richTextBoxFactory = () =>
@@ -236,7 +247,7 @@ namespace OLock.Tests
                     rtbFactoryCalls++;
                     throw new FileNotFoundException("Could not load file or assembly", "System.Diagnostics.FileVersionInfo");
                 };
-                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Latch test" });
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Latch test" });
 
                 // 首次点击：RichTextBox 抛 FileNotFoundException -> 降级为 TextBox 并锁定标志
                 using (Form first = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0))
@@ -260,6 +271,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -267,10 +279,12 @@ namespace OLock.Tests
         [Fact]
         public void ShowLogViewer_WhenConstructionThrows_DisposesFontAndLeavesNoActiveViewer()
         {
+            var prevConfig = Program.config;
             var prevHealth = Program.sharedRuntimeHealthProbe;
             Font? capturedFont = null;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
                 Logging.logFontFactory = () =>
@@ -291,6 +305,7 @@ namespace OLock.Tests
             {
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.config = prevConfig;
             }
         }
 
@@ -298,18 +313,22 @@ namespace OLock.Tests
         public void ShowLogViewer_PlainTextBoxFallback_HandlesLargeLogAndSearchFilterWithoutTruncation()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_large_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
 
                 // 构造约 420KB 日志（高于 TextBox 默认 32KB/64KB 上限，低于 Logging.Write 的 500KB 轮转阈值）
+                string paddingStamp = RecentStamp(-3600);
+                string tailStamp = RecentStamp(-5);
                 var lines = new List<string>(3700);
                 for (int i = 0; i < 3600; i++)
-                    lines.Add($"[2026-12-06 15:00:00] INFO: [Monitor] Padding entry #{i:D4} " + new string('A', 64));
-                lines.Add("[2026-12-06 15:41:09] ERROR: [App] Tail sentinel marker beyond 400KB");
+                    lines.Add($"[{paddingStamp}] INFO: [Monitor] Padding entry #{i:D4} " + new string('A', 64));
+                lines.Add($"[{tailStamp}] ERROR: [App] Tail sentinel marker beyond 400KB");
                 File.WriteAllLines(tempLog, lines);
                 long fileLen = new FileInfo(tempLog).Length;
                 Assert.InRange(fileLen, 400 * 1024, 495 * 1024);
@@ -349,6 +368,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -357,12 +377,14 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenShowAndDisposeThrowOnRichTextBox_StillDisposesFontAndLatchesFallback()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_show_throw_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             Font? capturedFont = null;
             int rtbCalls = 0;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.logFontFactory = () =>
@@ -376,7 +398,7 @@ namespace OLock.Tests
                     rtbCalls++;
                     return new FailingDisposeRichTextBox();
                 };
-                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Show-throw recovery" });
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Show-throw recovery" });
 
                 // 首次打开：构造成功但在 Show() 显示及后续 Dispose() 时均抛 FileNotFoundException
                 Assert.Throws<FileNotFoundException>(() =>
@@ -400,6 +422,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -408,12 +431,14 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenNormalCloseThrowsInRichTextBoxDispose_DisposesFontClearsActiveAndLatchesFallback()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_close_throw_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             Font? capturedFont = null;
             int rtbCalls = 0;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.logFontFactory = () =>
@@ -426,30 +451,41 @@ namespace OLock.Tests
                     rtbCalls++;
                     return new FailingDisposeRichTextBox();
                 };
-                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Close-throw recovery" });
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Close-throw recovery" });
 
-                // 使用生产默认的 LogViewerForm 正常打开日志窗口
-                Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
-                Assert.Same(viewer, Logging.ActiveLogViewerForTest);
-                Assert.False(Logging.RichTextBoxUnavailableForTest);
-                Assert.Equal(1, rtbCalls);
-
-                // 用户正常关闭窗口期间 RichTextBox.Dispose 抛出 Encoding.CodePages 缺失异常：
-                // Form.Close() 经 WM_CLOSE 进入 WndProc，WinForms 会将未捕获异常派发至 Application.ThreadException
-                // （生产中由 HandleUnhandledUiException 接管触发运行时自重启），同时字体、活跃引用与降级锁全部落地。
-                Exception? capturedThreadException = null;
-                ThreadExceptionEventHandler onThreadException = (_, e) => capturedThreadException = e.Exception;
+                // 在创建窗口句柄之前先挂载 Application.ThreadException，避免附加调试器时 WinForms 选走 DebuggableCallback 绕过 ThreadException；
+                // 同时兼容调试器强制直抛路径，保证测试在普通运行与调试器下均稳定通过。
+                Exception? capturedCloseException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedCloseException ??= e.Exception;
                 Application.ThreadException += onThreadException;
+                Form viewer;
                 try
                 {
-                    viewer.Close();
+                    // 使用生产默认的 LogViewerForm 正常打开日志窗口
+                    viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    Assert.Same(viewer, Logging.ActiveLogViewerForTest);
+                    Assert.False(Logging.RichTextBoxUnavailableForTest);
+                    Assert.Equal(1, rtbCalls);
+                    Assert.Null(capturedCloseException);
+
+                    // 用户正常关闭窗口期间 RichTextBox.Dispose 抛出 Encoding.CodePages 缺失异常：
+                    // Form.Close() 经 WM_CLOSE 进入 WndProc，WinForms 会将未捕获异常派发至 Application.ThreadException
+                    // （生产中由 HandleUnhandledUiException 接管触发运行时自重启），同时字体、活跃引用与降级锁全部落地。
+                    try
+                    {
+                        viewer.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        capturedCloseException ??= ex;
+                    }
                 }
                 finally
                 {
                     Application.ThreadException -= onThreadException;
                 }
 
-                Assert.IsType<FileNotFoundException>(capturedThreadException);
+                Assert.IsType<FileNotFoundException>(capturedCloseException);
                 Assert.True(viewer.IsDisposed);
                 Assert.Null(Logging.ActiveLogViewerForTest);
                 Assert.True(Logging.RichTextBoxUnavailableForTest);
@@ -467,6 +503,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -475,11 +512,13 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenDirectDisposeThrowsInRichTextBox_DisposesFontClearsActiveAndLatchesFallback()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_dispose_throw_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             Font? capturedFont = null;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.logFontFactory = () =>
@@ -488,7 +527,7 @@ namespace OLock.Tests
                     return capturedFont;
                 };
                 Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
-                File.WriteAllLines(tempLog, new[] { "[2026-12-06 15:41:09] INFO: [App] Direct-dispose recovery" });
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Direct-dispose recovery" });
 
                 Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 Assert.Throws<FileNotFoundException>(() => viewer.Dispose());
@@ -502,6 +541,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
@@ -510,11 +550,13 @@ namespace OLock.Tests
         public void ShowLogViewer_WhenRichTextBoxHandleCreationThrows_FallsBackToPlainTextBoxImmediately()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_handle_throw_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
             string? prevLogPath = Logging.SwapLogFilePath(tempLog);
             var prevHealth = Program.sharedRuntimeHealthProbe;
             int rtbCalls = 0;
             try
             {
+                Program.config = AppConfig.CreateDefault();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = () => true;
                 Logging.richTextBoxFactory = () =>
@@ -524,8 +566,8 @@ namespace OLock.Tests
                 };
                 File.WriteAllLines(tempLog, new[]
                 {
-                    "[2026-12-06 15:41:09] INFO: [App] Handle-fallback line",
-                    "[2026-12-06 15:41:10] ERROR: [App] Handle-fallback error"
+                    $"[{RecentStamp(-10)}] INFO: [App] Handle-fallback line",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Handle-fallback error"
                 });
 
                 // 构造期不抛错、仅在句柄创建阶段 CreateParams 抛 FileNotFoundException：
@@ -543,6 +585,7 @@ namespace OLock.Tests
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
             }
         }
