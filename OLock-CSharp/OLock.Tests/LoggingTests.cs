@@ -816,6 +816,80 @@ namespace OLock.Tests
         }
 
         [Fact]
+        public void ShutdownForExit_WhenActiveLogViewerRichTextBoxDisposeThrows_ClosesAndCleansUpWithoutThrowing()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_shutdown_h3_e2e_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            var prevTimer = Program.monitorTimer;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] H3 ShutdownForExit integration test" });
+
+                Exception? capturedThreadException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedThreadException ??= e.Exception;
+                Application.ThreadException += onThreadException;
+                Form viewer;
+                FlowLayoutPanel toolPanel;
+                Control[] toolChildren;
+                Exception? shutdownException;
+                try
+                {
+                    viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    Assert.False(viewer.IsDisposed);
+                    Assert.Same(viewer, Logging.ActiveLogViewerForTest);
+                    Assert.False(Logging.RichTextBoxUnavailableForTest);
+                    toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                    toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
+                    Assert.NotEmpty(toolChildren);
+
+                    // 端到端 H3：活跃日志窗口内损坏 RichTextBox 在退出期抛 FileNotFoundException 时，
+                    // ShutdownForExit 必须安全关闭并释放窗体/字体/工具条，不向外抛异常且不触发 ThreadException。
+                    shutdownException = Record.Exception(Program.ShutdownForExit);
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.Null(shutdownException);
+                Assert.Null(capturedThreadException);
+                Assert.True(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.ShuttingDown, Program.LifecycleState);
+                Assert.True(viewer.IsDisposed);
+                Assert.False(viewer.IsHandleCreated);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+                Assert.True(toolPanel.IsDisposed);
+                Assert.All(toolChildren, child => Assert.True(child.IsDisposed));
+            }
+            finally
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.monitorTimer = prevTimer;
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
         public void ShowLogViewer_WhenRichTextBoxDisposeThrowsOnNormalCloseOrDispose_StillDisposesToolPanelAndChildren()
         {
             string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_toolpanel_cleanup_{Guid.NewGuid():N}.log");

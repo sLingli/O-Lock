@@ -786,6 +786,7 @@ namespace OLock
                 try { timer.Stop(); } catch { }
                 try { timer.Dispose(); } catch { }
             }
+            try { Logging.CloseActiveLogViewerForShutdown(); } catch { }
             DisposeTrayIcon();
         }
 
