@@ -14,160 +14,251 @@ namespace OLock
     {
         private static Form? activeForm;
 
-        internal static void ShowSettingsWindow()
+        // 测试注入钩子：默认直连真实 WinForms 窗体与 ToolTip 构造
+        internal static Func<bool, Form> settingsFormFactory = activate => new SettingsDialogForm(activate);
+        internal static Func<ToolTip> toolTipFactory = () => new ToolTip();
+
+        internal static Form? ActiveFormForTest => activeForm;
+
+        internal static void ResetSettingsFormStateForTest()
+        {
+            var form = activeForm;
+            activeForm = null;
+            if (form != null && !form.IsDisposed)
+            {
+                try { form.Dispose(); } catch { }
+            }
+            settingsFormFactory = activate => new SettingsDialogForm(activate);
+            toolTipFactory = () => new ToolTip();
+        }
+
+        private sealed class SettingsDialogForm : Form
+        {
+            private readonly bool activateOnShow;
+            private Action? onDisposeFinally;
+
+            protected override bool ShowWithoutActivation => !activateOnShow;
+
+            public SettingsDialogForm(bool activateOnShow)
+            {
+                this.activateOnShow = activateOnShow;
+            }
+
+            internal void AttachDisposeFinally(Action callback) => onDisposeFinally = callback;
+
+            protected override void Dispose(bool disposing)
+            {
+                if (!disposing)
+                {
+                    base.Dispose(false);
+                    return;
+                }
+
+                try
+                {
+                    base.Dispose(true);
+                }
+                finally
+                {
+                    try { onDisposeFinally?.Invoke(); } catch { }
+                }
+            }
+        }
+
+        internal static void ShowSettingsWindow() => ShowSettingsWindowCore();
+
+        internal static Form ShowSettingsWindowCore(bool activateOnShow = true, bool showInTaskbar = true, double opacity = 1.0)
         {
             if (activeForm != null && !activeForm.IsDisposed)
             {
                 if (activeForm.WindowState == FormWindowState.Minimized)
                     activeForm.WindowState = FormWindowState.Normal;
                 activeForm.Show();
-                activeForm.Activate();
+                if (activateOnShow)
+                    activeForm.Activate();
                 activeForm.BringToFront();
-                return;
+                return activeForm;
             }
 
             var currentConfig = config;
+            Form? form = null;
+            ToolTip? tip = null;
+            bool tipDisposed = false;
 
-            var form = new Form
+            void DisposeTipOnce()
             {
-                Text = $"{Tr("tray_settings")} - {APP_NAME} {AppVersion}",
-                Width = 480,
-                Height = 484,
-                StartPosition = FormStartPosition.CenterScreen,
-                MinimizeBox = false,
-                MaximizeBox = false,
-                FormBorderStyle = FormBorderStyle.FixedDialog
-            };
-            activeForm = form;
-            form.FormClosed += (_, _) =>
+                if (tipDisposed || tip == null)
+                    return;
+                tipDisposed = true;
+                try { tip.Dispose(); } catch { }
+            }
+
+            try
             {
-                if (ReferenceEquals(activeForm, form))
+                form = settingsFormFactory(activateOnShow);
+                form.Text = $"{Tr("tray_settings")} - {APP_NAME} {AppVersion}";
+                form.Width = 480;
+                form.Height = 484;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MinimizeBox = false;
+                form.MaximizeBox = false;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.ShowInTaskbar = showInTaskbar;
+                form.Opacity = opacity;
+
+                int y = 15, labelW = 120, inputX = 140, inputW = 300;
+
+                // 监控进程名
+                form.Controls.Add(new Label { Text = Tr("settings_process_name"), Left = 10, Top = y + 3, Width = labelW });
+                var txtProcess = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.AppProcessName };
+                form.Controls.Add(txtProcess);
+                y += 32;
+
+                // 离线容忍
+                form.Controls.Add(new Label { Text = Tr("settings_offline_threshold"), Left = 10, Top = y + 3, Width = labelW });
+                var numThreshold = new NumericUpDown
+                {
+                    Left = inputX,
+                    Top = y,
+                    Width = inputW,
+                    Minimum = 1,
+                    Maximum = 120,
+                    Value = Math.Clamp(currentConfig.OfflineSeconds, 1, 120)
+                };
+                form.Controls.Add(numThreshold);
+                y += 32;
+
+                // 缓冲期（上下限与 AppConfig.Normalize 保持一致，避免保存时被静默钳制）
+                int minWarmup = Math.Clamp(currentConfig.MinWarmupSeconds, 1, 3600);
+                int maxWarmup = Math.Clamp(currentConfig.MaxWarmupSeconds, minWarmup, 3600);
+                form.Controls.Add(new Label { Text = Tr("settings_warmup"), Left = 10, Top = y + 3, Width = labelW });
+                var numWarmup = new NumericUpDown
+                {
+                    Left = inputX,
+                    Top = y,
+                    Width = inputW,
+                    Minimum = minWarmup,
+                    Maximum = maxWarmup,
+                    Value = Math.Clamp(currentConfig.WarmupSeconds, minWarmup, maxWarmup)
+                };
+                form.Controls.Add(numWarmup);
+                y += 32;
+
+                // 日志保留
+                form.Controls.Add(new Label { Text = Tr("settings_retention"), Left = 10, Top = y + 3, Width = labelW });
+                var numRetention = new NumericUpDown
+                {
+                    Left = inputX,
+                    Top = y,
+                    Width = inputW,
+                    Minimum = 1,
+                    Maximum = 365,
+                    Value = Math.Clamp(currentConfig.LogRetentionDays, 1, 365)
+                };
+                form.Controls.Add(numRetention);
+                y += 32;
+
+                // 允许的 IP 前缀（留空 = 自动匹配所有私网与局域网 IP）
+                tip = toolTipFactory();
+                form.Controls.Add(new Label { Text = Tr("settings_allowed_prefixes"), Left = 10, Top = y + 3, Width = labelW });
+                var txtAllowed = new TextBox
+                {
+                    Left = inputX,
+                    Top = y,
+                    Width = inputW,
+                    Text = string.Join(",", currentConfig.AllowedRemoteIpPrefixes),
+                    PlaceholderText = Tr("settings_allowed_prefixes_hint")
+                };
+                form.Controls.Add(txtAllowed);
+                tip.SetToolTip(txtAllowed, Tr("settings_allowed_prefixes_hint"));
+                y += 32;
+
+                // 忽略的 IP 前缀
+                form.Controls.Add(new Label { Text = Tr("settings_ignored_prefixes"), Left = 10, Top = y + 3, Width = labelW });
+                var txtIgnored = new TextBox { Left = inputX, Top = y, Width = inputW, Text = string.Join(",", currentConfig.IgnoredRemoteIpPrefixes) };
+                form.Controls.Add(txtIgnored);
+                y += 32;
+
+                // 睡眠命令
+                form.Controls.Add(new Label { Text = Tr("settings_sleep_command"), Left = 10, Top = y + 3, Width = labelW });
+                var txtSleepCmd = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.SleepCommand };
+                form.Controls.Add(txtSleepCmd);
+                y += 32;
+
+                // 睡眠参数
+                form.Controls.Add(new Label { Text = Tr("settings_sleep_arguments"), Left = 10, Top = y + 3, Width = labelW });
+                var txtSleepArgs = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.SleepArguments };
+                form.Controls.Add(txtSleepArgs);
+                y += 32;
+
+                // 详细日志
+                var chkVerbose = new CheckBox { Left = inputX, Top = y + 3, Width = inputW, Text = Tr("settings_verbose_log"), Checked = currentConfig.LogVerbose };
+                form.Controls.Add(chkVerbose);
+                y += 30;
+
+                // 启动时自动检查更新
+                var chkCheckUpdates = new CheckBox { Left = inputX, Top = y + 3, Width = inputW, Text = Tr("settings_check_updates"), Checked = currentConfig.CheckUpdatesOnStartup };
+                form.Controls.Add(chkCheckUpdates);
+                y += 40;
+
+                // 按钮
+                var saveBtn = new Button { Text = Tr("settings_save"), Width = 80, Left = inputX + inputW - 170, Top = y };
+                form.Controls.Add(saveBtn);
+                var cancelBtn = new Button { Text = Tr("settings_cancel"), Width = 80, Left = inputX + inputW - 80, Top = y };
+                form.Controls.Add(cancelBtn);
+
+                Form ownedForm = form;
+                saveBtn.Click += (s, e) =>
+                {
+                    ApplySettingsFromFields(
+                        currentConfig,
+                        txtProcess.Text,
+                        (int)numThreshold.Value,
+                        (int)numWarmup.Value,
+                        txtAllowed.Text,
+                        txtIgnored.Text,
+                        txtSleepCmd.Text,
+                        txtSleepArgs.Text,
+                        (int)numRetention.Value,
+                        chkVerbose.Checked,
+                        chkCheckUpdates.Checked);
+                    ownedForm.Close();
+                };
+
+                cancelBtn.Click += (s, e) => ownedForm.Close();
+
+                void CleanupFormOwnership()
+                {
+                    if (ReferenceEquals(activeForm, ownedForm))
+                        activeForm = null;
+                    DisposeTipOnce();
+                }
+
+                if (ownedForm is SettingsDialogForm dialogForm)
+                    dialogForm.AttachDisposeFinally(CleanupFormOwnership);
+
+                ownedForm.FormClosed += (_, _) =>
+                {
+                    if (ReferenceEquals(activeForm, ownedForm))
+                        activeForm = null;
+                };
+                ownedForm.Disposed += (_, _) => CleanupFormOwnership();
+
+                activeForm = ownedForm;
+                ownedForm.Show();
+                if (activateOnShow)
+                    ownedForm.Activate();
+                form = null;
+                return ownedForm;
+            }
+            catch
+            {
+                if (form != null && ReferenceEquals(activeForm, form))
                     activeForm = null;
-            };
-
-            int y = 15, labelW = 120, inputX = 140, inputW = 300;
-
-            // 监控进程名
-            form.Controls.Add(new Label { Text = Tr("settings_process_name"), Left = 10, Top = y + 3, Width = labelW });
-            var txtProcess = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.AppProcessName };
-            form.Controls.Add(txtProcess);
-            y += 32;
-
-            // 离线容忍
-            form.Controls.Add(new Label { Text = Tr("settings_offline_threshold"), Left = 10, Top = y + 3, Width = labelW });
-            var numThreshold = new NumericUpDown
-            {
-                Left = inputX,
-                Top = y,
-                Width = inputW,
-                Minimum = 1,
-                Maximum = 120,
-                Value = Math.Clamp(currentConfig.OfflineSeconds, 1, 120)
-            };
-            form.Controls.Add(numThreshold);
-            y += 32;
-
-            // 缓冲期（上下限与 AppConfig.Normalize 保持一致，避免保存时被静默钳制）
-            int minWarmup = Math.Clamp(currentConfig.MinWarmupSeconds, 1, 3600);
-            int maxWarmup = Math.Clamp(currentConfig.MaxWarmupSeconds, minWarmup, 3600);
-            form.Controls.Add(new Label { Text = Tr("settings_warmup"), Left = 10, Top = y + 3, Width = labelW });
-            var numWarmup = new NumericUpDown
-            {
-                Left = inputX,
-                Top = y,
-                Width = inputW,
-                Minimum = minWarmup,
-                Maximum = maxWarmup,
-                Value = Math.Clamp(currentConfig.WarmupSeconds, minWarmup, maxWarmup)
-            };
-            form.Controls.Add(numWarmup);
-            y += 32;
-
-            // 日志保留
-            form.Controls.Add(new Label { Text = Tr("settings_retention"), Left = 10, Top = y + 3, Width = labelW });
-            var numRetention = new NumericUpDown
-            {
-                Left = inputX,
-                Top = y,
-                Width = inputW,
-                Minimum = 1,
-                Maximum = 365,
-                Value = Math.Clamp(currentConfig.LogRetentionDays, 1, 365)
-            };
-            form.Controls.Add(numRetention);
-            y += 32;
-
-            // 允许的 IP 前缀（留空 = 自动匹配所有私网与局域网 IP）
-            var tip = new ToolTip();
-            form.Disposed += (_, _) => tip.Dispose();
-            form.Controls.Add(new Label { Text = Tr("settings_allowed_prefixes"), Left = 10, Top = y + 3, Width = labelW });
-            var txtAllowed = new TextBox
-            {
-                Left = inputX,
-                Top = y,
-                Width = inputW,
-                Text = string.Join(",", currentConfig.AllowedRemoteIpPrefixes),
-                PlaceholderText = Tr("settings_allowed_prefixes_hint")
-            };
-            tip.SetToolTip(txtAllowed, Tr("settings_allowed_prefixes_hint"));
-            form.Controls.Add(txtAllowed);
-            y += 32;
-
-            // 忽略的 IP 前缀
-            form.Controls.Add(new Label { Text = Tr("settings_ignored_prefixes"), Left = 10, Top = y + 3, Width = labelW });
-            var txtIgnored = new TextBox { Left = inputX, Top = y, Width = inputW, Text = string.Join(",", currentConfig.IgnoredRemoteIpPrefixes) };
-            form.Controls.Add(txtIgnored);
-            y += 32;
-
-            // 睡眠命令
-            form.Controls.Add(new Label { Text = Tr("settings_sleep_command"), Left = 10, Top = y + 3, Width = labelW });
-            var txtSleepCmd = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.SleepCommand };
-            form.Controls.Add(txtSleepCmd);
-            y += 32;
-
-            // 睡眠参数
-            form.Controls.Add(new Label { Text = Tr("settings_sleep_arguments"), Left = 10, Top = y + 3, Width = labelW });
-            var txtSleepArgs = new TextBox { Left = inputX, Top = y, Width = inputW, Text = currentConfig.SleepArguments };
-            form.Controls.Add(txtSleepArgs);
-            y += 32;
-
-            // 详细日志
-            var chkVerbose = new CheckBox { Left = inputX, Top = y + 3, Width = inputW, Text = Tr("settings_verbose_log"), Checked = currentConfig.LogVerbose };
-            form.Controls.Add(chkVerbose);
-            y += 30;
-
-            // 启动时自动检查更新
-            var chkCheckUpdates = new CheckBox { Left = inputX, Top = y + 3, Width = inputW, Text = Tr("settings_check_updates"), Checked = currentConfig.CheckUpdatesOnStartup };
-            form.Controls.Add(chkCheckUpdates);
-            y += 40;
-
-            // 按钮
-            var saveBtn = new Button { Text = Tr("settings_save"), Width = 80, Left = inputX + inputW - 170, Top = y };
-            var cancelBtn = new Button { Text = Tr("settings_cancel"), Width = 80, Left = inputX + inputW - 80, Top = y };
-
-            saveBtn.Click += (s, e) =>
-            {
-                ApplySettingsFromFields(
-                    currentConfig,
-                    txtProcess.Text,
-                    (int)numThreshold.Value,
-                    (int)numWarmup.Value,
-                    txtAllowed.Text,
-                    txtIgnored.Text,
-                    txtSleepCmd.Text,
-                    txtSleepArgs.Text,
-                    (int)numRetention.Value,
-                    chkVerbose.Checked,
-                    chkCheckUpdates.Checked);
-                form.Close();
-            };
-
-            cancelBtn.Click += (s, e) => form.Close();
-
-            form.Controls.Add(saveBtn);
-            form.Controls.Add(cancelBtn);
-            form.Show();
-            form.Activate();
+                try { form?.Dispose(); } catch { }
+                DisposeTipOnce();
+                throw;
+            }
         }
 
         // 先构建并 Normalize 新配置，再原子替换全局快照并同步状态机，避免后台线程读到未规整的中间状态
