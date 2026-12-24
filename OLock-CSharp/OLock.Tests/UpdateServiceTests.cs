@@ -876,10 +876,19 @@ namespace OLock.Tests
                 await File.WriteAllTextAsync(newFile, "new");
                 await File.WriteAllTextAsync(failedFile, "failed");
 
-                // 模拟旧进程尚未完全释放 .old 句柄
+                // 模拟旧进程尚未完全释放 .old 句柄，通过确定性同步屏障控制重试时序，彻底消除时间竞态
                 oldLock = new FileStream(oldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                Task retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(fakeExe, delayedRetryMs: 80);
+                Task retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
+                    fakeExe,
+                    delayedRetryMs: 2000,
+                    delayAsync: _ =>
+                    {
+                        retryEntered.TrySetResult();
+                        return allowRetry.Task;
+                    });
 
                 // .new / .failed / 临时目录应立即被清理；被锁住的 .old 留待延迟重试任务清理
                 Assert.False(File.Exists(newFile));
@@ -887,9 +896,12 @@ namespace OLock.Tests
                 Assert.False(Directory.Exists(stagingDir));
                 Assert.True(File.Exists(oldFile));
 
-                // 释放句柄后等待延迟补清任务结束
+                await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // 释放句柄后再放行延迟补清任务
                 oldLock.Dispose();
                 oldLock = null;
+                allowRetry.TrySetResult();
 
                 await retryTask.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.False(File.Exists(oldFile));
@@ -897,6 +909,182 @@ namespace OLock.Tests
             finally
             {
                 oldLock?.Dispose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task CleanupUpdateLeftoversCoreAsync_WhenTempAccessFails_StillCleansExeDirAndRetriesLockedOldFile()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_cleanup_temp_err_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string fakeExe = Path.Combine(tempDir, "OLock.exe");
+            string oldFile = fakeExe + ".old";
+            string newFile = fakeExe + ".new";
+            string failedFile = fakeExe + ".failed";
+            string stagingDir = Path.Combine(tempDir, ".olock_update_isolated");
+            FileStream? oldLock = null;
+            try
+            {
+                Directory.CreateDirectory(stagingDir);
+                await File.WriteAllTextAsync(fakeExe, "current");
+                await File.WriteAllTextAsync(oldFile, "old");
+                await File.WriteAllTextAsync(newFile, "new");
+                await File.WriteAllTextAsync(failedFile, "failed");
+
+                oldLock = new FileStream(oldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                Task retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
+                    fakeExe,
+                    delayedRetryMs: 2000,
+                    delayAsync: _ =>
+                    {
+                        retryEntered.TrySetResult();
+                        return allowRetry.Task;
+                    },
+                    tempPathProvider: () => throw new UnauthorizedAccessException("Simulated %TEMP% access denied"));
+
+                Assert.False(File.Exists(newFile));
+                Assert.False(File.Exists(failedFile));
+                Assert.False(Directory.Exists(stagingDir));
+                Assert.True(File.Exists(oldFile));
+
+                await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                oldLock.Dispose();
+                oldLock = null;
+                allowRetry.TrySetResult();
+
+                await retryTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(File.Exists(oldFile));
+            }
+            finally
+            {
+                oldLock?.Dispose();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_CleansStagingDirOnPreCancelledTokenAndMissingRuntimeExtractError()
+        {
+            var prevExtractor = UpdateService.zipExtractor;
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_m1_staging_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            byte[] originalPe = CreateFakePeBytes(0x71);
+            byte[] updatedPe = CreateFakePeBytes(0x72);
+
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                await File.WriteAllBytesAsync(targetExe, originalPe);
+
+                // 场景 1: 调用前 CancellationToken 已取消 -> 仍须删除 stagingDir，不得残留 ~62MB 解压/下载包
+                string staging1 = Path.Combine(tempDir, ".olock_update_precancel");
+                string zip1 = CreateZipWithExe(staging1, updatedPe);
+                using var preCancelled = new CancellationTokenSource();
+                preCancelled.Cancel();
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zip1, targetExe, staging1, preCancelled.Token));
+
+                Assert.False(Directory.Exists(staging1));
+                Assert.Equal(originalPe, await File.ReadAllBytesAsync(targetExe));
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                // 场景 2: 解压入口抛出运行时缺失 FileNotFoundException / DllNotFoundException -> 必须清理 stagingDir 并释放生命周期状态
+                string staging2 = Path.Combine(tempDir, ".olock_update_jitfnf");
+                string zip2 = CreateZipWithExe(staging2, updatedPe);
+                UpdateService.zipExtractor = (_, _) =>
+                    throw new FileNotFoundException("Could not load file or assembly", "System.IO.Compression.ZipFile, Version=8.0.0.0");
+
+                await Assert.ThrowsAsync<FileNotFoundException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zip2, targetExe, staging2));
+
+                Assert.False(Directory.Exists(staging2));
+                Assert.Equal(originalPe, await File.ReadAllBytesAsync(targetExe));
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+            }
+            finally
+            {
+                UpdateService.zipExtractor = prevExtractor;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WhenRuntimeRestartingInProgress_CancelsWithoutTouchingTargetExe()
+        {
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_h1_apply_race_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            byte[] originalPe = CreateFakePeBytes(0x81);
+            byte[] updatedPe = CreateFakePeBytes(0x82);
+            Task? applyTaskDuringProbe = null;
+            int exitCalls = 0;
+
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                await File.WriteAllBytesAsync(targetExe, originalPe);
+
+                string staging = Path.Combine(tempDir, ".olock_update_race");
+                string zipPath = CreateZipWithExe(staging, updatedPe);
+
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => targetExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                using var applyCompletedDuringProbe = new ManualResetEventSlim(false);
+                Program.processStarter = _ =>
+                {
+                    // 在 RuntimeRestarting 探测窗内，后台线程尝试执行 ApplyDownloadedZipAsync 必须被拒绝
+                    applyTaskDuringProbe = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await UpdateService.ApplyDownloadedZipAsync(zipPath, targetExe, staging);
+                        }
+                        finally
+                        {
+                            applyCompletedDuringProbe.Set();
+                        }
+                    });
+                    Assert.True(applyCompletedDuringProbe.Wait(TimeSpan.FromSeconds(5)));
+                    return Process.GetCurrentProcess();
+                };
+
+                Assert.True(Program.TryRestartForRuntimeRefresh("h1-race"));
+                Assert.NotNull(applyTaskDuringProbe);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => applyTaskDuringProbe!);
+
+                Assert.Equal(1, exitCalls);
+                Assert.False(Directory.Exists(staging));
+                Assert.False(File.Exists(targetExe + ".old"));
+                Assert.Equal(originalPe, await File.ReadAllBytesAsync(targetExe));
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }

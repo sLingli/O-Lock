@@ -1390,6 +1390,81 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public async Task ParseLatestReleaseJson_WhenMissingRuntimeExceptionOccurs_PropagatesToTriggerRuntimeRestart()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_m4_json_fnf_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m4_json_fnf_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevApiGet = UpdateService.releaseApiGetAsync;
+            var prevParser = UpdateService.jsonDocumentParser;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            int starterCalls = 0;
+            int exitCalls = 0;
+            string? capturedArgs = null;
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => exitCalls++;
+                Program.processStarter = psi =>
+                {
+                    starterCalls++;
+                    capturedArgs = psi.Arguments;
+                    return Process.GetCurrentProcess();
+                };
+
+                // 1. 直接调用 ParseLatestReleaseJson 遇到 DllNotFoundException 不得静默吞掉
+                UpdateService.jsonDocumentParser = _ => throw new DllNotFoundException("Unable to load native runtime dll");
+                Assert.Throws<DllNotFoundException>(() =>
+                    UpdateService.ParseLatestReleaseJson("{\"tag_name\":\"v1.6.0\"}", "1.5.1", "Lite"));
+
+                // 2. 经 CheckForUpdateAsync 调用时，异常上浮到外层 catch 触发延迟 --runtime-restart 并返回 Failed
+                UpdateService.releaseApiGetAsync = (_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"tag_name\":\"v1.6.0\"}")
+                });
+
+                var deferredCtx = new DeferredSyncContext();
+                Program.SetMainUiContextForTest(deferredCtx);
+                var result = await UpdateService.CheckForUpdateAsync();
+                Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+                Assert.Equal(0, starterCalls);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
+                deferredCtx.FlushAll();
+                Assert.Equal(1, starterCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.Equal(Program.RuntimeRestartArg, capturedArgs);
+            }
+            finally
+            {
+                UpdateService.jsonDocumentParser = prevParser;
+                UpdateService.releaseApiGetAsync = prevApiGet;
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
         private sealed class DeferredSyncContext : SynchronizationContext
         {
             private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();

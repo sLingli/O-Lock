@@ -60,8 +60,9 @@ namespace OLock
         internal const string ReleasesPageUrl = "https://github.com/sLingli/O-Lock/releases";
 
         // 若某次更新替换后拉起新版失败且回滚也失败，锁定后续重试以保护磁盘上唯一可用的 .old 备份
-        internal static bool PendingManualRecovery { get; private set; }
-        internal static void ResetRecoveryStateForTest() => PendingManualRecovery = false;
+        private static volatile bool pendingManualRecovery;
+        internal static bool PendingManualRecovery => pendingManualRecovery;
+        internal static void ResetRecoveryStateForTest() => pendingManualRecovery = false;
 
         private static readonly TimeSpan DownloadOverallTimeout = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan DownloadIdleReadTimeout = TimeSpan.FromSeconds(30);
@@ -72,9 +73,14 @@ namespace OLock
         private static readonly HttpClient apiHttpClient = CreateHttpClient(forGitHubApi: true);
         private static readonly HttpClient downloadHttpClient = CreateHttpClient(forGitHubApi: false);
 
-        // 测试注入钩子：默认直连 apiHttpClient
+        // 测试注入钩子：默认直连 apiHttpClient / JsonDocument.Parse / ZipFile.ExtractToDirectory
         internal static Func<string, CancellationToken, Task<HttpResponseMessage>> releaseApiGetAsync =
             (url, ct) => apiHttpClient.GetAsync(url, HttpCompletionOption.ResponseContentRead, ct);
+        internal static Func<string, JsonDocument> jsonDocumentParser = json => JsonDocument.Parse(json);
+        internal static Action<string, string> zipExtractor = ExtractZipToDirectory;
+
+        private static void ExtractZipToDirectory(string zipPath, string extractDir)
+            => ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
 
         private static ProductInfoHeaderValue CreateUserAgentHeader()
         {
@@ -205,7 +211,7 @@ namespace OLock
 
             try
             {
-                using var doc = JsonDocument.Parse(json);
+                using var doc = jsonDocumentParser(json);
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object)
                 {
@@ -302,7 +308,7 @@ namespace OLock
                     ReleaseNotes = body
                 };
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ContainsFileNotFoundException(ex))
             {
                 return new UpdateCheckResult
                 {
@@ -411,36 +417,60 @@ namespace OLock
             _ = CleanupUpdateLeftoversCoreAsync(exePath, delayedRetryMs: 2000);
         }
 
-        internal static Task CleanupUpdateLeftoversCoreAsync(string exePath, int delayedRetryMs = 2000)
+        internal static Task CleanupUpdateLeftoversCoreAsync(
+            string exePath,
+            int delayedRetryMs = 2000,
+            Func<int, Task>? delayAsync = null,
+            Func<string>? tempPathProvider = null)
         {
+            string? exeDir;
             try
             {
-                string? exeDir = Path.GetDirectoryName(exePath);
+                exeDir = Path.GetDirectoryName(exePath);
                 if (string.IsNullOrEmpty(exeDir) || !Directory.Exists(exeDir))
                     return Task.CompletedTask;
+            }
+            catch
+            {
+                return Task.CompletedTask;
+            }
 
-                string oldFile = exePath + ".old";
-                string failedFile = exePath + ".failed";
-                TryDeleteFile(oldFile);
-                TryDeleteFile(exePath + ".new");
-                TryDeleteFile(failedFile);
+            string oldFile = exePath + ".old";
+            string failedFile = exePath + ".failed";
+            TryDeleteFile(oldFile);
+            TryDeleteFile(exePath + ".new");
+            TryDeleteFile(failedFile);
 
+            try
+            {
                 foreach (string dir in Directory.GetDirectories(exeDir, ".olock_update_*"))
                 {
-                    try { Directory.Delete(dir, recursive: true); } catch { }
+                    TryDeleteDirectory(dir);
                 }
+            }
+            catch { }
 
-                string tempDir = Path.GetTempPath();
-                foreach (string bat in Directory.GetFiles(tempDir, "olock_updater_*.bat"))
+            // %TEMP% 枚举与清理独立隔离，避免权限异常或目录不可访问中断程序目录清理及延迟补清
+            try
+            {
+                string tempDir = (tempPathProvider ?? Path.GetTempPath)();
+                if (!string.IsNullOrEmpty(tempDir) && Directory.Exists(tempDir))
                 {
-                    try
+                    foreach (string bat in Directory.GetFiles(tempDir, "olock_updater_*.bat"))
                     {
-                        if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(bat)).TotalMinutes >= 10)
-                            File.Delete(bat);
+                        try
+                        {
+                            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(bat)).TotalMinutes >= 10)
+                                File.Delete(bat);
+                        }
+                        catch { }
                     }
-                    catch { }
                 }
+            }
+            catch { }
 
+            try
+            {
                 // 快速原地重启时旧进程可能尚未完全释放 .old / .failed 句柄，延迟补清一次
                 if (File.Exists(oldFile) || File.Exists(failedFile))
                 {
@@ -448,7 +478,9 @@ namespace OLock
                     {
                         try
                         {
-                            if (delayedRetryMs > 0)
+                            if (delayAsync != null)
+                                await delayAsync(delayedRetryMs).ConfigureAwait(false);
+                            else if (delayedRetryMs > 0)
                                 await Task.Delay(delayedRetryMs).ConfigureAwait(false);
                             TryDeleteFile(oldFile);
                             TryDeleteFile(failedFile);
@@ -468,6 +500,18 @@ namespace OLock
             {
                 if (File.Exists(path))
                     File.Delete(path);
+            }
+            catch { }
+        }
+
+        private static void TryDeleteDirectory(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, recursive: true);
             }
             catch { }
         }
@@ -559,33 +603,43 @@ namespace OLock
             CancellationToken cancellationToken = default,
             Func<bool>? tryEnterApplyPhase = null)
         {
-            if (string.IsNullOrWhiteSpace(release.DownloadUrl) ||
-                !release.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            bool acquiredUpdateActivity = false;
+            bool handedOffToApply = false;
+            string? stagingDir = null;
+
+            try
             {
-                throw new InvalidOperationException("No valid HTTPS download asset found for this release.");
-            }
-
-            if (PendingManualRecovery)
-                throw new InvalidOperationException("Previous update rollback did not complete; original backup (.old) is preserved. Please restore it or download manually from the release page.");
-
-            string? currentExePath = GetCurrentExecutablePath();
-            if (string.IsNullOrWhiteSpace(currentExePath) || !File.Exists(currentExePath))
-                throw new InvalidOperationException("Cannot determine current executable path.");
-
-            string exeDir = Path.GetDirectoryName(currentExePath)
-                ?? throw new InvalidOperationException("Cannot determine executable directory.");
-
-            // 下载阶段脱离 UI 线程，避免大包传输阻塞界面或拖拽窗口导致误超时
-            string stagingDir = Path.Combine(exeDir, $".olock_update_{Guid.NewGuid():N}");
-            string zipPath = await Task.Run(async () =>
-            {
-                // 下载前先验证目录可写，避免无权限目录下白下载几十 MB
-                EnsureDirectoryWritable(exeDir);
-                Directory.CreateDirectory(stagingDir);
-
-                try
+                if (string.IsNullOrWhiteSpace(release.DownloadUrl) ||
+                    !release.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 {
-                    string downloadedZip = Path.Combine(stagingDir, release.AssetName ?? "update.zip");
+                    throw new InvalidOperationException("No valid HTTPS download asset found for this release.");
+                }
+
+                if (PendingManualRecovery)
+                    throw new InvalidOperationException("Previous update rollback did not complete; original backup (.old) is preserved. Please restore it or download manually from the release page.");
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryBeginUpdateActivity())
+                    throw new OperationCanceledException(cancellationToken);
+                acquiredUpdateActivity = true;
+
+                string? currentExePath = GetCurrentExecutablePath();
+                if (string.IsNullOrWhiteSpace(currentExePath) || !File.Exists(currentExePath))
+                    throw new InvalidOperationException("Cannot determine current executable path.");
+
+                string exeDir = Path.GetDirectoryName(currentExePath)
+                    ?? throw new InvalidOperationException("Cannot determine executable directory.");
+
+                // 下载阶段脱离 UI 线程，避免大包传输阻塞界面或拖拽窗口导致误超时
+                stagingDir = Path.Combine(exeDir, $".olock_update_{Guid.NewGuid():N}");
+                string localStagingDir = stagingDir;
+                string zipPath = await Task.Run(async () =>
+                {
+                    // 下载前先验证目录可写，避免无权限目录下白下载几十 MB
+                    EnsureDirectoryWritable(exeDir);
+                    Directory.CreateDirectory(localStagingDir);
+
+                    string downloadedZip = Path.Combine(localStagingDir, release.AssetName ?? "update.zip");
                     LogInfo("Update", $"Downloading update from {release.DownloadUrl} to {downloadedZip}");
 
                     using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -631,20 +685,18 @@ namespace OLock
                     }
 
                     return downloadedZip;
-                }
-                catch
-                {
-                    try
-                    {
-                        if (Directory.Exists(stagingDir))
-                            Directory.Delete(stagingDir, recursive: true);
-                    }
-                    catch { }
-                    throw;
-                }
-            }, cancellationToken);
+                }, cancellationToken);
 
-            await ApplyDownloadedZipAsync(zipPath, currentExePath, stagingDir, cancellationToken, tryEnterApplyPhase);
+                handedOffToApply = true;
+                await ApplyDownloadedZipAsync(zipPath, currentExePath, localStagingDir, cancellationToken, tryEnterApplyPhase);
+            }
+            finally
+            {
+                if (!handedOffToApply)
+                    TryDeleteDirectory(stagingDir);
+                if (acquiredUpdateActivity)
+                    EndUpdateActivity();
+            }
         }
 
         // 解压校验已下载的更新包、原路径替换并拉起新版（失败时自动回滚并保护 .old 备份）
@@ -655,18 +707,26 @@ namespace OLock
             CancellationToken cancellationToken = default,
             Func<bool>? tryEnterApplyPhase = null)
         {
-            if (PendingManualRecovery)
-                throw new InvalidOperationException($"Previous update rollback did not complete; backup '{currentExePath}.old' is preserved. Please restore it or download manually from the release page.");
+            bool acquiredUpdateActivity = false;
+            bool stagingCleaned = false;
 
-            (bool swappedInPlace, string oldExePath) = await Task.Run(() =>
+            try
             {
-                try
+                if (PendingManualRecovery)
+                    throw new InvalidOperationException($"Previous update rollback did not complete; backup '{currentExePath}.old' is preserved. Please restore it or download manually from the release page.");
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryBeginUpdateActivity())
+                    throw new OperationCanceledException(cancellationToken);
+                acquiredUpdateActivity = true;
+
+                (bool swappedInPlace, string oldExePath) = await Task.Run(() =>
                 {
                     // 解压前再次检查取消，避免下载刚完成时用户已关窗/取消仍继续操作磁盘
                     cancellationToken.ThrowIfCancellationRequested();
 
                     string extractDir = Path.Combine(stagingDir, "extracted");
-                    ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+                    zipExtractor(zipPath, extractDir);
 
                     string targetFileName = Path.GetFileName(currentExePath);
                     string[] candidates = Directory.GetFiles(extractDir, "*.exe", SearchOption.AllDirectories);
@@ -677,9 +737,11 @@ namespace OLock
                     if (string.IsNullOrEmpty(newExePath) || !IsValidPeExecutable(newExePath))
                         throw new InvalidDataException("Extracted package does not contain a valid OLock executable.");
 
-                    // 进入不可逆替换阶段前最后一次原子检查取消/关窗闸门
+                    // 进入不可逆替换阶段前最后一次原子检查取消/关窗闸门与进程生命周期状态
                     cancellationToken.ThrowIfCancellationRequested();
                     if (tryEnterApplyPhase != null && !tryEnterApplyPhase())
+                        throw new OperationCanceledException(cancellationToken);
+                    if (LifecycleState != ProcessLifecycleState.Updating || IsShuttingDown)
                         throw new OperationCanceledException(cancellationToken);
 
                     // 优先采用 Windows NTFS 原地重命名替换（无需外部脚本，保留原路径与托盘配置）
@@ -710,55 +772,53 @@ namespace OLock
 
                     if (inPlace)
                     {
-                        try { Directory.Delete(stagingDir, recursive: true); } catch { }
+                        TryDeleteDirectory(stagingDir);
                         return (true, oldPath);
                     }
 
                     // 兜底路径：若运行中重命名被安全软件拦截，暂存为 .new 并拉起隐藏 cmd 等待当前进程退出后覆盖
                     string pendingExePath = currentExePath + ".new";
                     File.Copy(newExePath, pendingExePath, overwrite: true);
-                    try { Directory.Delete(stagingDir, recursive: true); } catch { }
+                    TryDeleteDirectory(stagingDir);
 
                     LaunchFallbackUpdaterScript(pendingExePath, currentExePath);
                     return (false, oldPath);
-                }
-                catch
+                }, cancellationToken);
+                stagingCleaned = true;
+
+                // 回到调用方（UI）线程执行退出与重启，保证 Mutex 释放与 WinForms 生命周期线程亲和
+                if (swappedInPlace)
                 {
                     try
                     {
-                        if (Directory.Exists(stagingDir))
-                            Directory.Delete(stagingDir, recursive: true);
+                        RestartIntoUpdatedExecutable(currentExePath);
                     }
-                    catch { }
-                    throw;
-                }
-            }, cancellationToken);
-
-            // 回到调用方（UI）线程执行退出与重启，保证 Mutex 释放与 WinForms 生命周期线程亲和
-            if (swappedInPlace)
-            {
-                try
-                {
-                    RestartIntoUpdatedExecutable(currentExePath);
-                }
-                catch (Exception restartEx)
-                {
-                    if (!TryRollbackExecutable(currentExePath, oldExePath))
+                    catch (Exception restartEx)
                     {
-                        PendingManualRecovery = true;
-                        string backupHint = File.Exists(oldExePath)
-                            ? $"Original backup is preserved at '{oldExePath}'."
-                            : $"Expected backup '{oldExePath}' was missing.";
-                        throw new IOException(
-                            $"Updated executable failed to start ({restartEx.Message}) and automatic rollback failed. {backupHint}",
-                            restartEx);
+                        if (!TryRollbackExecutable(currentExePath, oldExePath))
+                        {
+                            pendingManualRecovery = true;
+                            string backupHint = File.Exists(oldExePath)
+                                ? $"Original backup is preserved at '{oldExePath}'."
+                                : $"Expected backup '{oldExePath}' was missing.";
+                            throw new IOException(
+                                $"Updated executable failed to start ({restartEx.Message}) and automatic rollback failed. {backupHint}",
+                                restartEx);
+                        }
+                        throw;
                     }
-                    throw;
+                    return;
                 }
-                return;
-            }
 
-            ExitForExternalUpdater();
+                ExitForExternalUpdater();
+            }
+            finally
+            {
+                if (!stagingCleaned)
+                    TryDeleteDirectory(stagingDir);
+                if (acquiredUpdateActivity)
+                    EndUpdateActivity();
+            }
         }
 
         // 仅在已完成原地替换后调用：若 .old 备份意外缺失，必须返回 false 以防调用方误判为回滚成功
