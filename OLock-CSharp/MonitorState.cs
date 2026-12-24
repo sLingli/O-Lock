@@ -20,6 +20,11 @@ namespace OLock
         // 随后才建立持久的 ovmsocket 长连接；连续 4 秒（4 拍）确认可过滤抖动双连突刺，避免过早退出缓冲期引发误红/误睡眠。
         internal const int RequiredConfirmTicks = 4;
 
+        // 相邻两次在线确认拍之间允许的最大单调时钟间隔（毫秒）。
+        // 正常 1s 节拍下偶发 2~4s 扫描在途（null）仍可衔接；若因长扫描卡顿或 S0ix 暂停超过该间隔，
+        // 既有 ConnectConfirmCount 过期清零，避免后续单次短命突刺拼接陈旧进度误判在线。
+        internal const long ConfirmTickMaxGapMs = 5000;
+
         private AppConfig config;
         private readonly Action<string> info;
         private readonly Action<string> error;
@@ -38,6 +43,7 @@ namespace OLock
             IsOnline = false;
             OfflineSeconds = 0;
             ConnectConfirmCount = 0;
+            LastConfirmTickMs = null;
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
         }
@@ -55,6 +61,7 @@ namespace OLock
         public int WarmupRemaining { get; set; }
         public int OfflineSeconds { get; set; }
         public int ConnectConfirmCount { get; set; }
+        public long? LastConfirmTickMs { get; set; }
         public bool WasLocked { get; set; }
         public DateTime LastCheckSuccessTime { get; set; }
         public long? LastCheckSuccessTickMs { get; set; }
@@ -67,6 +74,26 @@ namespace OLock
             return (int)(elapsedMs / 1000L);
         }
 
+        private void ResetConnectConfirmation()
+        {
+            ConnectConfirmCount = 0;
+            LastConfirmTickMs = null;
+        }
+
+        private bool RecordConnectConfirmation(long nowMs)
+        {
+            if (ConnectConfirmCount > 0 && LastConfirmTickMs.HasValue)
+            {
+                long gapMs = nowMs - LastConfirmTickMs.Value;
+                if (gapMs < 0 || gapMs > ConfirmTickMaxGapMs)
+                    ConnectConfirmCount = 0;
+            }
+
+            ConnectConfirmCount++;
+            LastConfirmTickMs = nowMs;
+            return ConnectConfirmCount >= RequiredConfirmTicks;
+        }
+
         // 回到灰色状态（等待应用启动）：解锁、S3 唤醒、进程退出等场景
         public void ResetToWaiting()
         {
@@ -75,7 +102,7 @@ namespace OLock
             IsOnline = false;
             WaitReconnectAfterDrill = false;
             OfflineSeconds = 0;
-            ConnectConfirmCount = 0;
+            ResetConnectConfirmation();
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
             info("State: Waiting for app to start");
@@ -90,7 +117,7 @@ namespace OLock
             WaitReconnectAfterDrill = false;
             WarmupRemaining = warmupTime;
             OfflineSeconds = 0;
-            ConnectConfirmCount = 0;
+            ResetConnectConfirmation();
             IsOnline = false;
             info($"State: Warmup started ({warmupTime}s)");
         }
@@ -105,7 +132,7 @@ namespace OLock
             WaitReconnectAfterDrill = false;
             WarmupRemaining = 0;
             OfflineSeconds = 0;
-            ConnectConfirmCount = 0;
+            ResetConnectConfirmation();
             LastCheckSuccessTime = DateTime.Now;
             LastCheckSuccessTickMs = clockMs();
             info("State: Drill started, aligned to online monitoring state");
@@ -121,7 +148,7 @@ namespace OLock
             WaitReconnectAfterDrill = true;
             WarmupRemaining = 0;
             OfflineSeconds = 0;
-            ConnectConfirmCount = 0;
+            ResetConnectConfirmation();
             LastCheckSuccessTime = DateTime.MinValue;
             LastCheckSuccessTickMs = null;
             info("State: Drill ended, waiting for phone reconnect before resuming lock guard");
@@ -141,7 +168,7 @@ namespace OLock
                 {
                     // 演练后若手机仍未重连，屏幕解锁保持等待重连保护，不降级为缓冲期/常规等待，防止误锁；
                     // 同时清零锁屏前残留的重连确认进度，避免解锁后与短命突刺拼接误判。
-                    ConnectConfirmCount = 0;
+                    ResetConnectConfirmation();
                     return MonitorAction.None;
                 }
                 ResetToWaiting();
@@ -167,10 +194,12 @@ namespace OLock
             }
 
             // 3. 非空检查结果视为有效检查，盖时间戳（检查完成即更新，与结果无关）
+            long nowMs = 0;
             if (phoneConnected.HasValue)
             {
+                nowMs = clockMs();
                 LastCheckSuccessTime = DateTime.Now;
-                LastCheckSuccessTickMs = clockMs();
+                LastCheckSuccessTickMs = nowMs;
             }
 
             // 3.5 演练结束后的等待重连保护：手机未重连前保持静默，不触发缓冲期超时或离线锁屏
@@ -184,11 +213,10 @@ namespace OLock
 
                 if (phoneConnected == true)
                 {
-                    ConnectConfirmCount++;
-                    if (ConnectConfirmCount >= RequiredConfirmTicks)
+                    if (RecordConnectConfirmation(nowMs))
                     {
                         WaitReconnectAfterDrill = false;
-                        ConnectConfirmCount = 0;
+                        ResetConnectConfirmation();
                         IsOnline = true;
                         OfflineSeconds = 0;
                         info("State: Phone reconnected, normal monitoring resumed");
@@ -196,7 +224,7 @@ namespace OLock
                 }
                 else if (phoneConnected == false)
                 {
-                    ConnectConfirmCount = 0;
+                    ResetConnectConfirmation();
                 }
                 return MonitorAction.None;
             }
@@ -210,8 +238,9 @@ namespace OLock
             }
 
             // 5. 缓冲期阶段 (黄色)：每秒检查，倒计时按真实秒数递减；
-            // 需连续 RequiredConfirmTicks 拍检测到连接才视为持久会话建立并退出缓冲期，
-            // 确认期间不扣减 WarmupRemaining，断连则清零确认计数并正常扣减倒计时，null 跳过不计。
+            // 需连续 RequiredConfirmTicks 拍（且相邻确认拍间隔不超过 ConfirmTickMaxGapMs）检测到连接才退出缓冲期；
+            // 确认期间仍扣减 WarmupRemaining 但下限钳制在 1 秒（防止反复短命突刺拉长缓冲期，同时避免确认中途误超时），
+            // 断连则清零确认计数并正常扣减倒计时，null 跳过不计。
             if (IsWarmup)
             {
                 if (!appRunning)
@@ -222,20 +251,23 @@ namespace OLock
 
                 if (phoneConnected == true)
                 {
-                    ConnectConfirmCount++;
-                    if (ConnectConfirmCount >= RequiredConfirmTicks)
+                    if (RecordConnectConfirmation(nowMs))
                     {
                         IsWarmup = false;
                         WarmupRemaining = 0;
                         OfflineSeconds = 0;
-                        ConnectConfirmCount = 0;
+                        ResetConnectConfirmation();
                         IsOnline = true;
                         info("State: Phone connected (during warmup)");
+                    }
+                    else if (WarmupRemaining > 1)
+                    {
+                        WarmupRemaining--;
                     }
                 }
                 else if (phoneConnected == false)
                 {
-                    ConnectConfirmCount = 0;
+                    ResetConnectConfirmation();
                     WarmupRemaining--;
                     if (WarmupRemaining <= 0)
                     {

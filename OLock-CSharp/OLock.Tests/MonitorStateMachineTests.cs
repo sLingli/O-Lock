@@ -81,13 +81,14 @@ namespace OLock.Tests
                 Assert.True(m.IsWarmup);
                 Assert.False(m.IsOnline);
                 Assert.Equal(i, m.ConnectConfirmCount);
-                Assert.Equal(60, m.WarmupRemaining); // 确认期间不扣减缓冲期倒计时
+                Assert.Equal(60 - i, m.WarmupRemaining); // 确认期间仍扣减倒计时（下限 1s），防止短命突刺无限拉长缓冲期
             }
 
             Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
             Assert.False(m.IsWarmup);
             Assert.True(m.IsOnline);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
             Assert.Equal(0, m.WarmupRemaining);
             Assert.Equal(0, m.OfflineSeconds);
         }
@@ -99,11 +100,13 @@ namespace OLock.Tests
             m.Tick(false, true, null);
 
             // 模拟唤醒瞬间 1~3 秒的短命 HTTP/mTLS 双连突刺后断连（2026-12-06 15:40:22 误睡眠场景）
-            for (int i = 0; i < MonitorStateMachine.RequiredConfirmTicks - 1; i++)
+            int burstTicks = MonitorStateMachine.RequiredConfirmTicks - 1;
+            for (int i = 0; i < burstTicks; i++)
                 Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
 
             Assert.True(m.IsWarmup);
-            Assert.Equal(60, m.WarmupRemaining);
+            int remainingAfterBurst = 60 - burstTicks;
+            Assert.Equal(remainingAfterBurst, m.WarmupRemaining);
 
             // 突刺结束并连续 10 秒未建立持久连接：必须留在缓冲期扣减剩余时间，绝不能按 OfflineSeconds(9s) 提前误睡眠
             for (int i = 1; i <= 10; i++)
@@ -112,8 +115,9 @@ namespace OLock.Tests
                 Assert.True(m.IsWarmup);
                 Assert.False(m.IsOnline);
                 Assert.Equal(0, m.ConnectConfirmCount);
+                Assert.Null(m.LastConfirmTickMs);
                 Assert.Equal(0, m.OfflineSeconds);
-                Assert.Equal(60 - i, m.WarmupRemaining);
+                Assert.Equal(remainingAfterBurst - i, m.WarmupRemaining);
             }
 
             // 模拟再次短命突刺 1 秒后断开 1 秒，再建立真正持久连接（2026-12-06 15:41:16 变红闪烁场景）：全程保持黄色不闪红
@@ -125,7 +129,7 @@ namespace OLock.Tests
             Assert.True(m.IsWarmup);
             Assert.Equal(0, m.ConnectConfirmCount);
             Assert.Equal(0, m.OfflineSeconds);
-            Assert.Equal(49, m.WarmupRemaining);
+            Assert.Equal(remainingAfterBurst - 12, m.WarmupRemaining);
 
             for (int i = 0; i < MonitorStateMachine.RequiredConfirmTicks; i++)
                 Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
@@ -133,6 +137,7 @@ namespace OLock.Tests
             Assert.False(m.IsWarmup);
             Assert.True(m.IsOnline);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
         }
 
         [Fact]
@@ -143,12 +148,13 @@ namespace OLock.Tests
 
             m.Tick(false, true, phoneConnected: true);
             Assert.Equal(1, m.ConnectConfirmCount);
+            Assert.Equal(59, m.WarmupRemaining);
 
             // null（扫描在途）既不累加也不清零确认计数，也不扣减缓冲期
             m.Tick(false, true, phoneConnected: null);
             Assert.True(m.IsWarmup);
             Assert.Equal(1, m.ConnectConfirmCount);
-            Assert.Equal(60, m.WarmupRemaining);
+            Assert.Equal(59, m.WarmupRemaining);
 
             for (int i = 1; i < MonitorStateMachine.RequiredConfirmTicks; i++)
                 m.Tick(false, true, phoneConnected: true);
@@ -156,6 +162,7 @@ namespace OLock.Tests
             Assert.False(m.IsWarmup);
             Assert.True(m.IsOnline);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
         }
 
         [Fact]
@@ -355,6 +362,7 @@ namespace OLock.Tests
             Assert.False(m.WaitReconnectAfterDrill);
             Assert.Equal(0, m.OfflineSeconds);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
             Assert.Equal(DateTime.MinValue, m.LastCheckSuccessTime);
         }
 
@@ -383,6 +391,7 @@ namespace OLock.Tests
             Assert.True(m.WaitReconnectAfterDrill);
             Assert.False(m.IsWaitingForApp);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
         }
 
         [Fact]
@@ -463,6 +472,184 @@ namespace OLock.Tests
             Assert.False(m.WaitReconnectAfterDrill);
             Assert.True(m.IsWaitingForApp);
             Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
+        }
+
+        [Fact]
+        public void Warmup_StaleConfirmCount_ExpiresAfterMaxGap()
+        {
+            long nowMs = 10_000;
+            var m = Create(warmupSeconds: 60, clockMs: () => nowMs);
+            m.Tick(false, true, null);
+
+            for (int i = 1; i < MonitorStateMachine.RequiredConfirmTicks; i++)
+            {
+                nowMs += 1_000;
+                Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+                Assert.Equal(i, m.ConnectConfirmCount);
+            }
+            Assert.True(m.IsWarmup);
+            Assert.False(m.IsOnline);
+
+            // 模拟慢扫描卡顿或 S0ix 暂停超过 ConfirmTickMaxGapMs（10s > 5s）
+            nowMs += 10_000;
+            Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+            Assert.True(m.IsWarmup);
+            Assert.False(m.IsOnline);
+            Assert.Equal(1, m.ConnectConfirmCount); // 旧的 3 拍已过期清零，本拍重新计为第 1 拍
+
+            // 再连续 3 拍正常间隔连接后才正式切入在线监控
+            for (int i = 2; i < MonitorStateMachine.RequiredConfirmTicks; i++)
+            {
+                nowMs += 1_000;
+                Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+                Assert.Equal(i, m.ConnectConfirmCount);
+                Assert.True(m.IsWarmup);
+            }
+            nowMs += 1_000;
+            Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+            Assert.False(m.IsWarmup);
+            Assert.True(m.IsOnline);
+            Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
+        }
+
+        [Fact]
+        public void Warmup_ConfirmGapAtExactMaxGap_PreservesConfirmProgress()
+        {
+            long nowMs = 10_000;
+            var m = Create(warmupSeconds: 60, clockMs: () => nowMs);
+            m.Tick(false, true, null);
+
+            for (int i = 1; i < MonitorStateMachine.RequiredConfirmTicks; i++)
+            {
+                nowMs += 1_000;
+                m.Tick(false, true, phoneConnected: true);
+            }
+            Assert.Equal(MonitorStateMachine.RequiredConfirmTicks - 1, m.ConnectConfirmCount);
+
+            // 恰好等于 ConfirmTickMaxGapMs 时不视为过期，第 4 拍可顺利确认在线
+            nowMs += MonitorStateMachine.ConfirmTickMaxGapMs;
+            Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+            Assert.False(m.IsWarmup);
+            Assert.True(m.IsOnline);
+            Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
+        }
+
+        [Fact]
+        public void WaitReconnectAfterDrill_StaleConfirmCount_ExpiresAfterMaxGap()
+        {
+            long nowMs = 20_000;
+            var m = Create(clockMs: () => nowMs);
+            m.EnterPostDrillWaitReconnect();
+
+            for (int i = 1; i < MonitorStateMachine.RequiredConfirmTicks; i++)
+            {
+                nowMs += 1_000;
+                Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+                Assert.Equal(i, m.ConnectConfirmCount);
+                Assert.True(m.WaitReconnectAfterDrill);
+            }
+
+            // 演练后等待重连态同样受最大确认间隔约束，超过阈值后不得把旧的 3 拍与新突刺拼接
+            nowMs += 10_000;
+            Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+            Assert.True(m.WaitReconnectAfterDrill);
+            Assert.False(m.IsOnline);
+            Assert.Equal(1, m.ConnectConfirmCount);
+
+            for (int i = 2; i < MonitorStateMachine.RequiredConfirmTicks; i++)
+            {
+                nowMs += 1_000;
+                Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+                Assert.Equal(i, m.ConnectConfirmCount);
+                Assert.True(m.WaitReconnectAfterDrill);
+            }
+            nowMs += 1_000;
+            Assert.Equal(MonitorAction.None, m.Tick(false, true, phoneConnected: true));
+            Assert.False(m.WaitReconnectAfterDrill);
+            Assert.True(m.IsOnline);
+            Assert.Equal(0, m.ConnectConfirmCount);
+            Assert.Null(m.LastConfirmTickMs);
+        }
+
+        [Fact]
+        public void Warmup_RepeatedTransientBlipCycles_StillCountsDownAndClampsFloorAtOne()
+        {
+            // 分支 A：反复“3 秒短连 + 1 秒断连”仍按真实节奏扣减 WarmupRemaining，
+            // 且到达下限 1 秒后第 4 个连续在线拍仍可正常切入在线监控
+            long nowSuccess = 10_000;
+            var mSuccess = Create(warmupSeconds: 30, clockMs: () => nowSuccess);
+            mSuccess.Tick(false, true, null);
+            Assert.Equal(30, mSuccess.WarmupRemaining);
+
+            // 7 轮 × (3s 连 + 1s 断) = 28 秒 -> WarmupRemaining 应严格扣减至 2，绝不会停在 23 或 30
+            for (int cycle = 0; cycle < 7; cycle++)
+            {
+                for (int t = 0; t < 3; t++)
+                {
+                    nowSuccess += 1_000;
+                    Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: true));
+                    Assert.True(mSuccess.IsWarmup);
+                }
+                nowSuccess += 1_000;
+                Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: false));
+                Assert.True(mSuccess.IsWarmup);
+                Assert.Equal(0, mSuccess.ConnectConfirmCount);
+            }
+            Assert.Equal(2, mSuccess.WarmupRemaining);
+
+            // 第 8 轮进入 1s 下限钳制：前 3 个连续在线拍把倒计时从 2 降到 1 并钳制在 1
+            nowSuccess += 1_000;
+            Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: true));
+            Assert.Equal(1, mSuccess.WarmupRemaining);
+            Assert.Equal(1, mSuccess.ConnectConfirmCount);
+
+            nowSuccess += 1_000;
+            Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: true));
+            Assert.Equal(1, mSuccess.WarmupRemaining);
+            Assert.Equal(2, mSuccess.ConnectConfirmCount);
+
+            nowSuccess += 1_000;
+            Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: true));
+            Assert.Equal(1, mSuccess.WarmupRemaining);
+            Assert.Equal(3, mSuccess.ConnectConfirmCount);
+            Assert.True(mSuccess.IsWarmup);
+
+            // 第 4 个连续在线拍成功切入 Online
+            nowSuccess += 1_000;
+            Assert.Equal(MonitorAction.None, mSuccess.Tick(false, true, phoneConnected: true));
+            Assert.True(mSuccess.IsOnline);
+            Assert.False(mSuccess.IsWarmup);
+            Assert.Equal(0, mSuccess.WarmupRemaining);
+
+            // 分支 B：同样的 7 轮短连 + 3 拍在线钳制在 1s 后若再次断开，立即超时锁屏（不会被拉长到 4 倍缓冲期）
+            long nowFail = 10_000;
+            var mFail = Create(warmupSeconds: 30, clockMs: () => nowFail);
+            mFail.Tick(false, true, null);
+            for (int cycle = 0; cycle < 7; cycle++)
+            {
+                for (int t = 0; t < 3; t++)
+                {
+                    nowFail += 1_000;
+                    Assert.Equal(MonitorAction.None, mFail.Tick(false, true, phoneConnected: true));
+                }
+                nowFail += 1_000;
+                Assert.Equal(MonitorAction.None, mFail.Tick(false, true, phoneConnected: false));
+            }
+            for (int t = 0; t < 3; t++)
+            {
+                nowFail += 1_000;
+                Assert.Equal(MonitorAction.None, mFail.Tick(false, true, phoneConnected: true));
+                Assert.Equal(1, mFail.WarmupRemaining);
+            }
+
+            nowFail += 1_000;
+            Assert.Equal(MonitorAction.Lock, mFail.Tick(false, true, phoneConnected: false));
+            Assert.True(mFail.IsWaitingForApp);
+            Assert.Equal(0, mFail.ConnectConfirmCount);
+            Assert.Null(mFail.LastConfirmTickMs);
         }
     }
 }
