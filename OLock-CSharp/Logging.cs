@@ -56,9 +56,43 @@ namespace OLock
             plainTextBoxFactory = () => new TextBox();
         }
 
+        // 供退出流程安全关闭活跃日志窗口，防止 Application.Exit() 释放损坏的 RichTextBox 时抛异常中断退出
+        internal static void CloseActiveLogViewerForShutdown()
+        {
+            var viewer = activeLogViewer;
+            activeLogViewer = null;
+            if (viewer == null || viewer.IsDisposed)
+                return;
+
+            if (viewer is LogViewerForm viewerForm)
+                viewerForm.SuppressDisposeRethrowForShutdown();
+
+            try
+            {
+                viewer.Close();
+            }
+            catch (Exception ex)
+            {
+                LogError("Log", $"Failed to close log viewer during shutdown: {Describe(ex)}");
+            }
+
+            if (!viewer.IsDisposed)
+            {
+                try
+                {
+                    viewer.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    LogError("Log", $"Failed to dispose log viewer during shutdown: {Describe(ex)}");
+                }
+            }
+        }
+
         private sealed class LogViewerForm : Form
         {
             private readonly bool activateOnShow;
+            private bool suppressDisposeRethrow;
             private Action<Exception>? onChildDisposeError;
             private Action? onDisposeFinally;
 
@@ -68,6 +102,8 @@ namespace OLock
             {
                 this.activateOnShow = activateOnShow;
             }
+
+            internal void SuppressDisposeRethrowForShutdown() => suppressDisposeRethrow = true;
 
             internal void AttachDisposeHooks(Action<Exception> onChildDisposeError, Action onDisposeFinally)
             {
@@ -90,11 +126,15 @@ namespace OLock
                 catch (Exception ex)
                 {
                     try { onChildDisposeError?.Invoke(ex); } catch { }
-                    throw;
+                    // 正常运行时保留重抛以便触发未捕获 UI 异常自重启；退出阶段抑制重抛，避免打断 Application.Exit() 留下无托盘僵尸进程
+                    if (!Program.IsShuttingDown && !suppressDisposeRethrow)
+                        throw;
                 }
                 finally
                 {
                     try { onDisposeFinally?.Invoke(); } catch { }
+                    onChildDisposeError = null;
+                    onDisposeFinally = null;
                 }
             }
         }
@@ -285,7 +325,7 @@ namespace OLock
             }
 
             Form? form = null;
-            FlowLayoutPanel? unownedToolPanel = null;
+            FlowLayoutPanel? createdToolPanel = null;
             Font? createdFont = null;
             bool fontDisposed = false;
             RichTextBox? richLogBox = null;
@@ -320,7 +360,7 @@ namespace OLock
                     Padding = new Padding(4),
                     FlowDirection = FlowDirection.LeftToRight
                 };
-                unownedToolPanel = toolPanel;
+                createdToolPanel = toolPanel;
 
                 var searchBox = new TextBox { Width = 180, PlaceholderText = Tr("tray_log_search") };
                 var levelCombo = new ComboBox { Width = 120, DropDownStyle = ComboBoxStyle.DropDownList };
@@ -533,13 +573,17 @@ namespace OLock
                 form.Controls.Add(viewerBox);
                 unownedLogBox = null;
                 form.Controls.Add(toolPanel);
-                unownedToolPanel = null;
 
                 Form ownedForm = form;
                 void CleanupViewerOwnership()
                 {
                     if (ReferenceEquals(activeLogViewer, ownedForm))
                         activeLogViewer = null;
+                    // 若 Controls[0] (RichTextBox) 在 base.Dispose(true) 中抛异常，WinForms 会中断子控件遍历导致 toolPanel 泄漏，此处兜底释放
+                    if (!toolPanel.IsDisposed)
+                    {
+                        try { toolPanel.Dispose(); } catch { }
+                    }
                     DisposeFontOnce();
                 }
 
@@ -579,8 +623,11 @@ namespace OLock
                 if (form != null && ReferenceEquals(activeLogViewer, form))
                     activeLogViewer = null;
                 try { unownedLogBox?.Dispose(); } catch { }
-                try { unownedToolPanel?.Dispose(); } catch { }
                 try { form?.Dispose(); } catch { }
+                if (createdToolPanel != null && !createdToolPanel.IsDisposed)
+                {
+                    try { createdToolPanel.Dispose(); } catch { }
+                }
                 DisposeFontOnce();
                 throw;
             }

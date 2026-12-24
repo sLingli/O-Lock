@@ -590,6 +590,200 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ShowLogViewer_WhenDisposedDuringShutdownAndRichTextBoxThrows_SuppressesRethrowAndCleansUpAllResources()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_shutdown_dispose_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            var prevTimer = Program.monitorTimer;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Shutdown dispose test" });
+
+                Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
+                Assert.NotEmpty(toolChildren);
+
+                // 进入程序退出态（模拟 Application.Exit 之前 Program.ShutdownForExit 已置位 IsShuttingDown）
+                Program.ShutdownForExit();
+                Assert.True(Program.IsShuttingDown);
+
+                // 退出期间即使 RichTextBox.Dispose() 抛出 FileNotFoundException，也不得向外重抛打断 Application.Exit()
+                Exception? disposeException = Record.Exception(() => viewer.Dispose());
+                Assert.Null(disposeException);
+                Assert.True(viewer.IsDisposed);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+                Assert.True(toolPanel.IsDisposed);
+                Assert.All(toolChildren, child => Assert.True(child.IsDisposed));
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Program.monitorTimer = prevTimer;
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CloseActiveLogViewerForShutdown_WhenRichTextBoxDisposeThrows_SafelyClosesAndCleansUp()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_close_shutdown_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] CloseActiveLogViewerForShutdown test" });
+
+                Exception? capturedThreadException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedThreadException ??= e.Exception;
+                Application.ThreadException += onThreadException;
+                Form viewer;
+                FlowLayoutPanel toolPanel;
+                Control[] toolChildren;
+                try
+                {
+                    viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                    toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
+
+                    // 即使尚未显式置位 Program.IsShuttingDown，CloseActiveLogViewerForShutdown 也必须安全关闭且不触发 ThreadException
+                    Exception? closeException = Record.Exception(Logging.CloseActiveLogViewerForShutdown);
+                    Assert.Null(closeException);
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.Null(capturedThreadException);
+                Assert.True(viewer.IsDisposed);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+                Assert.True(toolPanel.IsDisposed);
+                Assert.All(toolChildren, child => Assert.True(child.IsDisposed));
+
+                // 幂等验证：无活跃窗口时再次调用安全无操作
+                Assert.Null(Record.Exception(Logging.CloseActiveLogViewerForShutdown));
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenRichTextBoxDisposeThrowsOnNormalCloseOrDispose_StillDisposesToolPanelAndChildren()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_toolpanel_cleanup_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] ToolPanel cleanup test" });
+
+                // 场景 1：正常 Close() 期间 RichTextBox.Dispose() 抛异常，toolPanel 及其 5 个子控件仍必须被释放
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+
+                Exception? capturedCloseException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedCloseException ??= e.Exception;
+                Application.ThreadException += onThreadException;
+                FlowLayoutPanel closeToolPanel;
+                Control[] closeToolChildren;
+                try
+                {
+                    Form closeViewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    closeToolPanel = closeViewer.Controls.OfType<FlowLayoutPanel>().Single();
+                    closeToolChildren = closeToolPanel.Controls.Cast<Control>().ToArray();
+                    Assert.Equal(5, closeToolChildren.Length);
+
+                    try
+                    {
+                        closeViewer.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        capturedCloseException ??= ex;
+                    }
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.IsType<FileNotFoundException>(capturedCloseException);
+                Assert.True(closeToolPanel.IsDisposed);
+                Assert.All(closeToolChildren, child => Assert.True(child.IsDisposed));
+
+                // 场景 2：直接 Dispose() 期间 RichTextBox.Dispose() 抛异常，toolPanel 及其 5 个子控件同样必须被释放
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () => new FailingDisposeRichTextBox();
+
+                Form disposeViewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var disposeToolPanel = disposeViewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var disposeToolChildren = disposeToolPanel.Controls.Cast<Control>().ToArray();
+                Assert.Equal(5, disposeToolChildren.Length);
+
+                Assert.Throws<FileNotFoundException>(() => disposeViewer.Dispose());
+                Assert.True(disposeToolPanel.IsDisposed);
+                Assert.All(disposeToolChildren, child => Assert.True(child.IsDisposed));
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
         private sealed class FailingShowForm : Form
         {
             protected override bool ShowWithoutActivation => true;
