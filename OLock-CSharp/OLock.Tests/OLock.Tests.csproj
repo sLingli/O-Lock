@@ -12,6 +12,8 @@
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <!-- 显式固定 xunit 2.5.3 -> NETStandard.Library 1.6.1 传递依赖版本以消除 2 个高危 NuGet CVE（0 漏洞）；
+         .NET 8 会自动裁剪旧版运行时资产，不会导致运行时降级，请勿误删 -->
     <PackageReference Include="System.Net.Http" Version="4.3.4" />
     <PackageReference Include="System.Text.RegularExpressions" Version="4.3.1" />
     <PackageReference Include="xunit" Version="2.5.3" />
