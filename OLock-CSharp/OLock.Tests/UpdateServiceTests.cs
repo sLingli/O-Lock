@@ -454,7 +454,7 @@ namespace OLock.Tests
             string oldExe = targetExe + ".old";
             try
             {
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.monitorTimer = testTimer;
                 testTimer.Start();
 
@@ -480,7 +480,7 @@ namespace OLock.Tests
             finally
             {
                 Program.processStarter = prevStarter;
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 testTimer.Stop();
                 Program.monitorTimer = prevTimer;
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
@@ -505,7 +505,7 @@ namespace OLock.Tests
             try
             {
                 UpdateService.ResetRecoveryStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.exitForUpdateAction = () => { }; // 防止极端高负载超时误杀 testhost
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -559,7 +559,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 TrayUI.DisposeTrayIcon();
                 testTimer.Stop();
                 Program.monitorTimer = prevTimer;
@@ -582,7 +582,7 @@ namespace OLock.Tests
             try
             {
                 UpdateService.ResetRecoveryStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 await File.WriteAllBytesAsync(targetExe, originalPe);
 
                 string staging1 = Path.Combine(tempDir, ".olock_update_lock1");
@@ -618,7 +618,7 @@ namespace OLock.Tests
                 avLockStream?.Dispose();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.processStarter = prevStarter;
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
@@ -642,6 +642,7 @@ namespace OLock.Tests
             };
             try
             {
+                Program.ResetLifecycleStateForTest();
                 window.Show();
                 Assert.True(window.IsHandleCreated);
                 Assert.False(UpdateForm.IsApplyingUpdate);
@@ -671,6 +672,7 @@ namespace OLock.Tests
                 if (!window.IsDisposed)
                     window.ExitApplyPhaseForTest();
                 Assert.False(UpdateForm.IsApplyingUpdate);
+                Program.ResetLifecycleStateForTest();
             }
         }
 
@@ -718,6 +720,7 @@ namespace OLock.Tests
             byte[] updatedPe = CreateFakePeBytes(0x66);
             FileStream? avLockStream = null;
             int trayExitCalls = 0;
+            bool applyingDuringRestart = false;
             bool closeBlockedDuringApply = false;
             bool quitBlockedDuringApply = false;
             using var pumpCtx = new PumpableSyncContext();
@@ -730,7 +733,7 @@ namespace OLock.Tests
                 SynchronizationContext.SetSynchronizationContext(pumpCtx);
                 Localization.currentLang = "en";
                 UpdateService.ResetRecoveryStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.exitForUpdateAction = () => { };
                 TrayUI.exitApplicationAction = () => trayExitCalls++;
                 Program.config = AppConfig.CreateDefault();
@@ -767,8 +770,8 @@ namespace OLock.Tests
 
                 Program.processStarter = psi =>
                 {
-                    // 此刻正处于真实进入应用阶段后的重启调用点（UI 线程）：验证窗口关窗锁与托盘退出锁同时生效
-                    Assert.True(UpdateForm.IsApplyingUpdate);
+                    // 此刻正处于真实进入应用阶段后的重启调用点（UI 线程）：仅记录状态避免 Assert 被上层 catch 吞掉
+                    applyingDuringRestart = UpdateForm.IsApplyingUpdate;
                     window.Close();
                     closeBlockedDuringApply = !window.IsDisposed;
 
@@ -786,6 +789,7 @@ namespace OLock.Tests
                 Assert.True(installTask.IsCompleted, "Install flow did not complete within 5s");
                 Assert.Equal(TaskStatus.RanToCompletion, installTask.Status);
 
+                Assert.True(applyingDuringRestart);
                 Assert.True(closeBlockedDuringApply);
                 Assert.True(quitBlockedDuringApply);
                 Assert.True(UpdateService.PendingManualRecovery);
@@ -838,7 +842,7 @@ namespace OLock.Tests
                 Program.exitForUpdateAction = prevExitAction;
                 TrayUI.exitApplicationAction = prevTrayExit;
                 TrayUI.DisposeTrayIcon();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
@@ -891,6 +895,8 @@ namespace OLock.Tests
             string failedFile = fakeExe + ".failed";
             string stagingDir = Path.Combine(tempDir, ".olock_update_stale");
             FileStream? oldLock = null;
+            var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? retryTask = null;
             try
             {
                 Directory.CreateDirectory(stagingDir);
@@ -902,9 +908,8 @@ namespace OLock.Tests
                 // 模拟旧进程尚未完全释放 .old 句柄，通过确定性同步屏障控制重试时序，彻底消除时间竞态
                 oldLock = new FileStream(oldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                Task retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
+                retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
                     fakeExe,
                     delayedRetryMs: 2000,
                     delayAsync: _ =>
@@ -932,6 +937,11 @@ namespace OLock.Tests
             finally
             {
                 oldLock?.Dispose();
+                allowRetry.TrySetResult();
+                if (retryTask != null)
+                {
+                    try { await retryTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
@@ -947,6 +957,8 @@ namespace OLock.Tests
             string failedFile = fakeExe + ".failed";
             string stagingDir = Path.Combine(tempDir, ".olock_update_isolated");
             FileStream? oldLock = null;
+            var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? retryTask = null;
             try
             {
                 Directory.CreateDirectory(stagingDir);
@@ -957,9 +969,8 @@ namespace OLock.Tests
 
                 oldLock = new FileStream(oldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var allowRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                Task retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
+                retryTask = UpdateService.CleanupUpdateLeftoversCoreAsync(
                     fakeExe,
                     delayedRetryMs: 2000,
                     delayAsync: _ =>
@@ -985,6 +996,11 @@ namespace OLock.Tests
             finally
             {
                 oldLock?.Dispose();
+                allowRetry.TrySetResult();
+                if (retryTask != null)
+                {
+                    try { await retryTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
@@ -1054,6 +1070,8 @@ namespace OLock.Tests
             byte[] originalPe = CreateFakePeBytes(0x81);
             byte[] updatedPe = CreateFakePeBytes(0x82);
             Task? applyTaskDuringProbe = null;
+            var applyCompletedDuringProbe = new ManualResetEventSlim(false);
+            bool waitedDuringProbe = false;
             int exitCalls = 0;
 
             try
@@ -1070,10 +1088,10 @@ namespace OLock.Tests
                 Program.currentExecutablePathProvider = () => targetExe;
                 Program.updatedProcessStabilityProbeMs = 0;
                 Program.exitForUpdateAction = () => exitCalls++;
-                using var applyCompletedDuringProbe = new ManualResetEventSlim(false);
                 Program.processStarter = _ =>
                 {
                     // 在 RuntimeRestarting 探测窗内，后台线程尝试执行 ApplyDownloadedZipAsync 必须被拒绝
+                    // 不在 processStarter 内做 Assert，避免生产 catch 吞掉 XunitException
                     applyTaskDuringProbe = Task.Run(async () =>
                     {
                         try
@@ -1085,11 +1103,12 @@ namespace OLock.Tests
                             applyCompletedDuringProbe.Set();
                         }
                     });
-                    Assert.True(applyCompletedDuringProbe.Wait(TimeSpan.FromSeconds(5)));
+                    waitedDuringProbe = applyCompletedDuringProbe.Wait(TimeSpan.FromSeconds(5));
                     return Process.GetCurrentProcess();
                 };
 
                 Assert.True(Program.TryRestartForRuntimeRefresh("h1-race"));
+                Assert.True(waitedDuringProbe, "Apply task did not complete within 5s during runtime restart probe");
                 Assert.NotNull(applyTaskDuringProbe);
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => applyTaskDuringProbe!);
 
@@ -1100,6 +1119,11 @@ namespace OLock.Tests
             }
             finally
             {
+                if (applyTaskDuringProbe != null)
+                {
+                    try { await applyTaskDuringProbe.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+                applyCompletedDuringProbe.Dispose();
                 Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.currentExecutablePathProvider = prevExeProvider;
@@ -1140,11 +1164,16 @@ namespace OLock.Tests
                 disposedWindow.Close();
                 disposedWindow.Dispose();
 
+                Assert.True(disposedWindow.CancelRequestedForTest);
                 Assert.False(disposedWindow.TryEnterApplyPhaseForTest());
                 Assert.False(UpdateForm.IsApplyingUpdate);
                 Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
 
-                // 场景 2 (H2): 取消下载后 SetApplyingState(false) 不得清零 cancelRequested；仅发起新一轮下载才会重置
+                // 场景 2 (H2/H5): 在构造 activeWindow 之前安装 pumpCtx，确保 LockUiForApply 始终封送到当前测试线程；
+                // 取消下载后直接断言 CancelRequestedForTest 保持为 true，杜绝被已取消的 downloadCts 掩盖回归
+                using var pumpCtx = new PumpableSyncContext();
+                SynchronizationContext.SetSynchronizationContext(pumpCtx);
+
                 using var activeWindow = new UpdateWindow(release, activateOnShow: false)
                 {
                     ShowInTaskbar = false,
@@ -1158,28 +1187,31 @@ namespace OLock.Tests
                     return cancelGate.Task;
                 };
 
-                using var pumpCtx = new PumpableSyncContext();
-                SynchronizationContext.SetSynchronizationContext(pumpCtx);
                 Task firstDownload = activeWindow.RunInstallForTestAsync();
                 activeWindow.SimulateCancelClickForTest();
                 pumpCtx.PumpUntil(() => firstDownload.IsCompleted, timeoutMs: 3000);
                 Assert.True(firstDownload.IsCompleted);
+                Assert.True(activeWindow.CancelRequestedForTest);
 
-                // 取消完成后直接调用 ExitApplyPhaseForTest + TryEnterApplyPhaseForTest 仍必须返回 false
+                // 取消完成后直接调用 ExitApplyPhaseForTest：cancelRequested 绝不得被清零，TryEnterApplyPhaseForTest 仍必须返回 false
                 activeWindow.ExitApplyPhaseForTest();
+                Assert.True(activeWindow.CancelRequestedForTest);
                 Assert.False(activeWindow.TryEnterApplyPhaseForTest());
                 Assert.False(UpdateForm.IsApplyingUpdate);
 
                 // 显式发起新一轮下载后，cancelRequested 被复位，tryEnterApplyPhase 正常放行
                 bool secondEnteredApply = false;
+                bool cancelFlagClearedInSecondRun = false;
                 activeWindow.installExecutorForTest = (_, _, _, tryEnterApply) =>
                 {
+                    cancelFlagClearedInSecondRun = !activeWindow.CancelRequestedForTest;
                     secondEnteredApply = tryEnterApply != null && tryEnterApply();
                     return Task.CompletedTask;
                 };
                 Task secondDownload = activeWindow.RunInstallForTestAsync();
                 pumpCtx.PumpUntil(() => secondDownload.IsCompleted, timeoutMs: 3000);
                 Assert.True(secondDownload.IsCompletedSuccessfully);
+                Assert.True(cancelFlagClearedInSecondRun);
                 Assert.True(secondEnteredApply);
                 Assert.False(UpdateForm.IsApplyingUpdate);
                 Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
@@ -1193,7 +1225,7 @@ namespace OLock.Tests
         }
 
         [Fact]
-        public void UpdateWindow_LongStatusErrorWithOldPath_ExpandsStatusLabelWithoutClippingOrOverlap()
+        public void UpdateWindow_LongStatusErrorWithOldPath_ExpandsAndShrinksStatusLabelWithoutClippingOrOverlap()
         {
             string prevLang = Localization.currentLang;
             try
@@ -1216,7 +1248,9 @@ namespace OLock.Tests
                     Opacity = 0
                 };
                 window.Show();
+                int initialStatusHeight = window.StatusLabelSizeForTest.Height;
                 int initialClientHeight = window.ClientSize.Height;
+                int initialNotesHeaderTop = window.NotesHeaderTopForTest;
 
                 string longError =
                     @"Updated executable failed to start (Access denied by antivirus) and automatic rollback failed. " +
@@ -1229,13 +1263,479 @@ namespace OLock.Tests
                     ErrorMessage = longError
                 });
 
-                Assert.True(window.StatusLabelSizeForTest.Height > 36, $"Expected statusLabel height > 36, got {window.StatusLabelSizeForTest.Height}");
+                Assert.True(window.StatusLabelSizeForTest.Height > initialStatusHeight, $"Expected statusLabel height > {initialStatusHeight}, got {window.StatusLabelSizeForTest.Height}");
                 Assert.True(window.NotesHeaderTopForTest > window.StatusLabelBottomForTest, "notesHeaderLabel must not overlap expanded statusLabel");
                 Assert.True(window.ClientSize.Height > initialClientHeight, "Form client height should expand with statusLabel");
+
+                // L4: 切回短文案后，statusLabel、下方控件坐标与窗体高度均须收缩回初始尺寸
+                window.RenderCheckResultForTest(new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpToDate,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.1"
+                });
+
+                Assert.Equal(initialStatusHeight, window.StatusLabelSizeForTest.Height);
+                Assert.Equal(initialNotesHeaderTop, window.NotesHeaderTopForTest);
+                Assert.Equal(initialClientHeight, window.ClientSize.Height);
             }
             finally
             {
                 Localization.currentLang = prevLang;
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WhenInPlaceMoveAndRollbackFail_SetsPendingManualRecoveryAndSkipsFallback()
+        {
+            var prevFileMover = UpdateService.fileMover;
+            var prevFallbackLauncher = UpdateService.fallbackUpdaterLauncher;
+            var prevExitAction = Program.exitForUpdateAction;
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_h3_rollback_fail_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            string oldExe = targetExe + ".old";
+            byte[] originalPe = CreateFakePeBytes(0x91);
+            byte[] updatedPe = CreateFakePeBytes(0x92);
+            int fallbackCalls = 0;
+            int exitCalls = 0;
+            FileStream? oldLockStream = null;
+
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.exitForUpdateAction = () => exitCalls++;
+                UpdateService.fallbackUpdaterLauncher = (_, _) => fallbackCalls++;
+
+                // 场景 1 (H3): 原 exe 已移为 .old，移入新 exe 失败且 .old 被杀软锁住导致回滚失败 ->
+                // 必须立刻置位 PendingManualRecovery 并抛出含 .old 路径的 IOException，绝不吞掉走 fallback 脚本
+                await File.WriteAllBytesAsync(targetExe, originalPe);
+                string staging1 = Path.Combine(tempDir, ".olock_update_h3_locked");
+                string zip1 = CreateZipWithExe(staging1, updatedPe);
+
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    if (string.Equals(src, targetExe, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(dst, oldExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Move(src, dst);
+                        return;
+                    }
+                    if (string.Equals(dst, targetExe, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(src, oldExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        oldLockStream = new FileStream(oldExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        throw new IOException("Simulated AV blocked moving new exe into place");
+                    }
+                    File.Move(src, dst);
+                };
+
+                var lockedEx = await Assert.ThrowsAsync<IOException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zip1, targetExe, staging1));
+                Assert.Contains("automatic rollback failed", lockedEx.Message);
+                Assert.Contains(oldExe, lockedEx.Message);
+                Assert.True(UpdateService.PendingManualRecovery);
+                Assert.Equal(0, fallbackCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.False(Directory.Exists(staging1));
+                Assert.False(File.Exists(targetExe));
+                Assert.True(File.Exists(oldExe));
+                oldLockStream?.Dispose();
+                oldLockStream = null;
+                Assert.Equal(originalPe, await File.ReadAllBytesAsync(oldExe));
+
+                // 场景 2 (H3): 原 exe 已移为 .old，随后 .old 丢失且移入新 exe 失败 ->
+                // 同样必须置位 PendingManualRecovery 并抛出含 .old 路径提示的 IOException，绝不走 fallback
+                UpdateService.ResetRecoveryStateForTest();
+                Program.ResetLifecycleStateForTest();
+                File.Delete(oldExe);
+                await File.WriteAllBytesAsync(targetExe, originalPe);
+                string staging2 = Path.Combine(tempDir, ".olock_update_h3_missing");
+                string zip2 = CreateZipWithExe(staging2, updatedPe);
+
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    if (string.Equals(src, targetExe, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(dst, oldExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Move(src, dst);
+                        return;
+                    }
+                    if (string.Equals(dst, targetExe, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(src, oldExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Delete(oldExe);
+                        throw new UnauthorizedAccessException("Simulated AV quarantined new exe and backup");
+                    }
+                    File.Move(src, dst);
+                };
+
+                var missingEx = await Assert.ThrowsAsync<IOException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zip2, targetExe, staging2));
+                Assert.Contains("automatic rollback failed", missingEx.Message);
+                Assert.Contains(oldExe, missingEx.Message);
+                Assert.Contains("missing", missingEx.Message);
+                Assert.True(UpdateService.PendingManualRecovery);
+                Assert.Equal(0, fallbackCalls);
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.False(Directory.Exists(staging2));
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+            }
+            finally
+            {
+                oldLockStream?.Dispose();
+                UpdateService.fileMover = prevFileMover;
+                UpdateService.fallbackUpdaterLauncher = prevFallbackLauncher;
+                Program.exitForUpdateAction = prevExitAction;
+                UpdateService.ResetRecoveryStateForTest();
+                Program.ResetLifecycleStateForTest();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WhenInPlaceNewMoveFailsButRollbackSucceeds_RestoresOriginalAndUsesFallback()
+        {
+            var prevFileMover = UpdateService.fileMover;
+            var prevFallbackLauncher = UpdateService.fallbackUpdaterLauncher;
+            var prevExitAction = Program.exitForUpdateAction;
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_h3_rollback_ok_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            string oldExe = targetExe + ".old";
+            byte[] originalPe = CreateFakePeBytes(0x93);
+            byte[] updatedPe = CreateFakePeBytes(0x94);
+            string? capturedPending = null;
+            string? capturedTarget = null;
+            int fallbackCalls = 0;
+            int exitCalls = 0;
+
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                await File.WriteAllBytesAsync(targetExe, originalPe);
+
+                string staging = Path.Combine(tempDir, ".olock_update_h3_ok");
+                string zipPath = CreateZipWithExe(staging, updatedPe);
+
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    if (string.Equals(dst, targetExe, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(src, oldExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new IOException("Simulated transient block moving new exe");
+                    }
+                    File.Move(src, dst);
+                };
+                UpdateService.fallbackUpdaterLauncher = (pending, target) =>
+                {
+                    fallbackCalls++;
+                    capturedPending = pending;
+                    capturedTarget = target;
+                };
+                Program.exitForUpdateAction = () => exitCalls++;
+
+                await UpdateService.ApplyDownloadedZipAsync(zipPath, targetExe, staging);
+
+                Assert.False(UpdateService.PendingManualRecovery);
+                Assert.Equal(1, fallbackCalls);
+                Assert.Equal(1, exitCalls);
+                Assert.Equal(targetExe, capturedTarget);
+                Assert.Equal(targetExe + ".new", capturedPending);
+                Assert.True(File.Exists(targetExe));
+                Assert.Equal(originalPe, await File.ReadAllBytesAsync(targetExe));
+                Assert.False(File.Exists(oldExe));
+                Assert.True(File.Exists(capturedPending!));
+                Assert.Equal(updatedPe, await File.ReadAllBytesAsync(capturedPending!));
+                Assert.False(Directory.Exists(staging));
+            }
+            finally
+            {
+                UpdateService.fileMover = prevFileMover;
+                UpdateService.fallbackUpdaterLauncher = prevFallbackLauncher;
+                Program.exitForUpdateAction = prevExitAction;
+                UpdateService.ResetRecoveryStateForTest();
+                Program.ResetLifecycleStateForTest();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UpdateForm_ShowUpdateWindow_HandlesFailuresDisposedCleanupReferenceGuardAndRestore()
+        {
+            var prevActive = UpdateForm.ActiveWindowForTest;
+            var prevFactory = UpdateForm.windowFactoryForTest;
+            var prevShowAction = UpdateForm.showWindowActionForTest;
+            UpdateWindow? createdForShowFailure = null;
+            UpdateWindow? firstWindow = null;
+            UpdateWindow? replacementWindow = null;
+
+            try
+            {
+                UpdateForm.SetActiveWindowForTest(null);
+
+                // 场景 1 (M4): 构造阶段抛异常 -> ActiveWindowForTest 保持为 null
+                UpdateForm.windowFactoryForTest = _ => throw new InvalidOperationException("Simulated ctor failure");
+                Assert.Throws<InvalidOperationException>(() => UpdateForm.ShowUpdateWindow());
+                Assert.Null(UpdateForm.ActiveWindowForTest);
+
+                // 场景 2 (M4): Show/Activate 阶段抛异常 -> 清理 ActiveWindowForTest 并安全 Dispose 新建窗口
+                var prefetched = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+                UpdateForm.windowFactoryForTest = res =>
+                {
+                    createdForShowFailure = new UpdateWindow(res, activateOnShow: false)
+                    {
+                        ShowInTaskbar = false,
+                        Opacity = 0
+                    };
+                    return createdForShowFailure;
+                };
+                UpdateForm.showWindowActionForTest = w =>
+                {
+                    w.Show();
+                    throw new InvalidOperationException("Simulated Show/Activate failure");
+                };
+                Assert.Throws<InvalidOperationException>(() => UpdateForm.ShowUpdateWindow(prefetched));
+                Assert.Null(UpdateForm.ActiveWindowForTest);
+                Assert.NotNull(createdForShowFailure);
+                Assert.True(createdForShowFailure!.IsDisposed);
+
+                // 场景 3 (M4): 正常打开后直接 Dispose（不走 Close）-> Disposed 事件清理 ActiveWindowForTest
+                UpdateForm.showWindowActionForTest = prevShowAction;
+                UpdateForm.windowFactoryForTest = res => new UpdateWindow(res, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                UpdateForm.ShowUpdateWindow(prefetched);
+                firstWindow = UpdateForm.ActiveWindowForTest;
+                Assert.NotNull(firstWindow);
+                Assert.False(firstWindow!.IsDisposed);
+
+                // 场景 4 (M4): 最小化后再次 ShowUpdateWindow -> 复用 BringActiveWindowToFront 恢复并刷新 prefetched
+                firstWindow.WindowState = FormWindowState.Minimized;
+                var prefetchedNewer = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.3",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite-1.5.3.zip"
+                };
+                UpdateForm.ShowUpdateWindow(prefetchedNewer);
+                Assert.Same(firstWindow, UpdateForm.ActiveWindowForTest);
+                Assert.Equal(FormWindowState.Normal, firstWindow.WindowState);
+                Assert.Contains("1.5.3", firstWindow.StatusLabelTextForTest);
+
+                // 若 activeWindow 已切换为新实例，旧窗口 Disposed 不得误清 newer activeWindow（ReferenceEquals 校验）
+                replacementWindow = new UpdateWindow(prefetched, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                UpdateForm.SetActiveWindowForTest(replacementWindow);
+                firstWindow.Dispose();
+                Assert.Same(replacementWindow, UpdateForm.ActiveWindowForTest);
+
+                // 再正常打开并直接 Dispose，验证 Disposed 事件清空自身引用
+                replacementWindow.Dispose();
+                UpdateForm.SetActiveWindowForTest(null);
+                UpdateForm.ShowUpdateWindow(prefetched);
+                var directDisposeWin = UpdateForm.ActiveWindowForTest;
+                Assert.NotNull(directDisposeWin);
+                directDisposeWin!.Dispose();
+                Assert.Null(UpdateForm.ActiveWindowForTest);
+            }
+            finally
+            {
+                firstWindow?.Dispose();
+                replacementWindow?.Dispose();
+                UpdateForm.showWindowActionForTest = prevShowAction;
+                UpdateForm.windowFactoryForTest = prevFactory;
+                UpdateForm.SetActiveWindowForTest(prevActive);
+            }
+        }
+
+        [Fact]
+        public void ApplyStateCounter_UnderflowProtectedAndResetByLifecycleReset()
+        {
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.False(Program.IsApplyingUpdate);
+
+                // 多次零值下溢递减不得产生负债
+                UpdateForm.NotifyApplyStateChanged(false);
+                UpdateForm.NotifyApplyStateChanged(false);
+                UpdateForm.NotifyApplyStateChanged(false);
+                Assert.False(UpdateForm.IsApplyingUpdate);
+
+                // 随后 +1 -> true，单次 -1 立即归零
+                UpdateForm.NotifyApplyStateChanged(true);
+                Assert.True(UpdateForm.IsApplyingUpdate);
+                Assert.True(Program.IsApplyingUpdate);
+                UpdateForm.NotifyApplyStateChanged(false);
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.False(Program.IsApplyingUpdate);
+
+                // 嵌套 +1 / +1 -> 需两次 -1 归零
+                UpdateForm.NotifyApplyStateChanged(true);
+                UpdateForm.NotifyApplyStateChanged(true);
+                UpdateForm.NotifyApplyStateChanged(false);
+                Assert.True(UpdateForm.IsApplyingUpdate);
+                UpdateForm.NotifyApplyStateChanged(false);
+                Assert.False(UpdateForm.IsApplyingUpdate);
+
+                // ResetLifecycleStateForTest 必须清零 activeApplyCount
+                UpdateForm.NotifyApplyStateChanged(true);
+                Assert.True(UpdateForm.IsApplyingUpdate);
+                Program.ResetLifecycleStateForTest();
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.False(Program.IsApplyingUpdate);
+            }
+            finally
+            {
+                Program.ResetLifecycleStateForTest();
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_ConcurrentTryEnterApplyPhaseAndDispose_NeverStrandsIsApplyingUpdate()
+        {
+            var prevSyncCtx = SynchronizationContext.Current;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                // H1/L4: 并发竞速后台 TryEnterApplyPhaseCore 与 UI Dispose，验证 applyGate -> lifecycleGate 严格序列化绝不滞留 IsApplyingUpdate
+                for (int i = 0; i < 40; i++)
+                {
+                    var window = new UpdateWindow(release, activateOnShow: false)
+                    {
+                        ShowInTaskbar = false,
+                        Opacity = 0
+                    };
+                    Exception? bgError = null;
+                    using var startBarrier = new Barrier(2);
+                    var bgThread = new Thread(() =>
+                    {
+                        try
+                        {
+                            startBarrier.SignalAndWait(5000);
+                            window.TryEnterApplyPhaseForTest();
+                        }
+                        catch (Exception ex)
+                        {
+                            bgError = ex;
+                        }
+                    })
+                    {
+                        IsBackground = true
+                    };
+                    bgThread.Start();
+
+                    Assert.True(startBarrier.SignalAndWait(5000));
+                    window.Dispose();
+                    Assert.True(bgThread.Join(TimeSpan.FromSeconds(5)));
+                    Assert.Null(bgError);
+
+                    Assert.False(UpdateForm.IsApplyingUpdate, $"IsApplyingUpdate stranded after race iteration {i}");
+                    Assert.False(Program.IsApplyingUpdate, $"Program.IsApplyingUpdate stranded after race iteration {i}");
+                    Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                }
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+            }
+        }
+
+        [Fact]
+        public void UpdateWindow_TryEnterApplyPhase_WhenUiContextPostThrows_StillEntersAndLogsWithoutCorruptingState()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_l1_post_throw_{Guid.NewGuid():N}.log");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevSyncCtx = SynchronizationContext.Current;
+            var throwingCtx = new ThrowingPostSyncContext();
+
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                SynchronizationContext.SetSynchronizationContext(throwingCtx);
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                using var window = new UpdateWindow(release, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+
+                // L1: uiContext.Post 抛异常时不得打断 TryEnterApplyPhaseCore 返回值或损坏应用计数
+                Assert.True(window.TryEnterApplyPhaseForTest());
+                Assert.Equal(1, throwingCtx.PostCalls);
+                Assert.True(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("Failed to dispatch apply UI lock"));
+
+                window.ExitApplyPhaseForTest();
+                Assert.False(UpdateForm.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        private sealed class ThrowingPostSyncContext : SynchronizationContext
+        {
+            private int postCalls;
+            public int PostCalls => Volatile.Read(ref postCalls);
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                Interlocked.Increment(ref postCalls);
+                throw new InvalidOperationException("Simulated SynchronizationContext.Post failure");
             }
         }
 

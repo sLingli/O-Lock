@@ -673,6 +673,85 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void Program_TryBeginUserShutdown_AndTrayQuit_AreMutuallyExclusiveWithUpdateApply()
+        {
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevExit = TrayUI.exitApplicationAction;
+            var prevSyncCtx = SynchronizationContext.Current;
+            string prevLang = Localization.currentLang;
+            int exitCalls = 0;
+
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                Localization.currentLang = "en";
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                TrayUI.exitApplicationAction = () => exitCalls++;
+                TrayUI.InitTrayIcon();
+
+                // 1. 不可逆替换阶段激活时，TryBeginUserShutdown 必须原子拒绝并标记 blockedByUpdateApply=true
+                Assert.True(Program.TryEnterUpdateApplyPhase());
+                Assert.False(Program.TryBeginUserShutdown(out bool blockedByApply));
+                Assert.True(blockedByApply);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+
+                // 2. 退出替换阶段后（即便仍处于普通下载 Updating 态），TryBeginUserShutdown 原子切入 ShuttingDown
+                Program.ExitUpdateApplyPhase();
+                Assert.True(Program.TryBeginUpdateActivity());
+                Assert.True(Program.TryBeginUserShutdown(out bool blockedAfterApply));
+                Assert.False(blockedAfterApply);
+                Assert.True(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.ShuttingDown, Program.LifecycleState);
+
+                // 3. 关停已占位后：并发 TryEnterUpdateApplyPhase 与二次 TryBeginUserShutdown 均必须拒绝，ShutdownForExit 保持幂等
+                Assert.False(Program.TryEnterUpdateApplyPhase());
+                Assert.False(Program.IsApplyingUpdate);
+                Assert.False(Program.TryBeginUserShutdown(out bool blockedSecond));
+                Assert.False(blockedSecond);
+                Assert.Null(Record.Exception(Program.ShutdownForExit));
+                Assert.True(Program.IsShuttingDown);
+
+                // 4. 无 SynchronizationContext 时，TrayUI 直接退出路径同样受 TryBeginUserShutdown 原子保护
+                Program.ResetLifecycleStateForTest();
+                TrayUI.InitTrayIcon();
+                var quitItem = TrayUI.TrayIconForTest!.ContextMenuStrip!.Items
+                    .OfType<ToolStripMenuItem>()
+                    .First(i => i.Text == Localization.Tr("tray_quit"));
+
+                Assert.True(Program.TryEnterUpdateApplyPhase());
+                try
+                {
+                    quitItem.PerformClick();
+                    Assert.Equal(0, exitCalls);
+                    Assert.False(Program.IsShuttingDown);
+                }
+                finally
+                {
+                    Program.ExitUpdateApplyPhase();
+                }
+
+                quitItem.PerformClick();
+                Assert.Equal(1, exitCalls);
+                Assert.True(Program.IsShuttingDown);
+                Assert.False(Program.TryEnterUpdateApplyPhase());
+            }
+            finally
+            {
+                TrayUI.exitApplicationAction = prevExit;
+                TrayUI.DisposeTrayIcon();
+                Program.ResetLifecycleStateForTest();
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Localization.currentLang = prevLang;
+            }
+        }
+
         private sealed class DeferredSyncContext : SynchronizationContext
         {
             private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();

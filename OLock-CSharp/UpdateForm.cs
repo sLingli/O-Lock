@@ -20,6 +20,11 @@ namespace OLock
         internal static void SetActiveWindowForTest(UpdateWindow? window) => activeWindow = window;
         internal static Func<UpdateCheckResult?, UpdateWindow> windowFactoryForTest =
             prefetched => new UpdateWindow(prefetched);
+        internal static Action<UpdateWindow> showWindowActionForTest = window =>
+        {
+            window.Show();
+            window.Activate();
+        };
 
         // 统一以 Program.lifecycleGate 下的 activeApplyCount 作为唯一真相源
         internal static bool IsApplyingUpdate => Program.IsApplyingUpdate;
@@ -62,8 +67,7 @@ namespace OLock
 
                 window.FormClosed += ClearIfActive;
                 window.Disposed += ClearIfActive;
-                window.Show();
-                window.Activate();
+                showWindowActionForTest(window);
             }
             catch
             {

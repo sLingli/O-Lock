@@ -527,8 +527,7 @@ namespace OLock.Tests
                 File.WriteAllText(fakeExe, "placeholder");
                 SynchronizationContext.SetSynchronizationContext(deferredCtx);
                 Program.SetMainUiContextForTest(deferredCtx);
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -576,8 +575,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 TrayUI.DisposeTrayIcon();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
@@ -609,8 +607,7 @@ namespace OLock.Tests
                 // 模拟 WM_POWERBROADCAST 在 UI 线程触发（SynchronizationContext.Current == mainUiContext）
                 SynchronizationContext.SetSynchronizationContext(deferredCtx);
                 Program.SetMainUiContextForTest(deferredCtx);
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -645,8 +642,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
@@ -677,8 +673,7 @@ namespace OLock.Tests
                 File.WriteAllText(fakeExe, "placeholder");
                 SynchronizationContext.SetSynchronizationContext(deferredCtx);
                 Program.SetMainUiContextForTest(deferredCtx);
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
@@ -751,8 +746,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
@@ -779,8 +773,7 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
                 Program.currentExecutablePathProvider = () => fakeExe;
@@ -817,8 +810,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
@@ -843,8 +835,7 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
                 Program.currentExecutablePathProvider = () => fakeExe;
@@ -890,8 +881,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
@@ -912,8 +902,7 @@ namespace OLock.Tests
 
             try
             {
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.config = AppConfig.CreateDefault();
                 Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
                 Program.sharedRuntimeHealthProbe = () => false;
@@ -943,8 +932,7 @@ namespace OLock.Tests
                 Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Program.processStarter = prevStarter;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
                 Logging.SwapLogFilePath(prevLogPath);
@@ -971,8 +959,7 @@ namespace OLock.Tests
             try
             {
                 File.WriteAllText(fakeExe, "placeholder");
-                Program.ResetShutdownStateForTest();
-                Program.ResetRuntimeRestartStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
                 Program.currentExecutablePathProvider = () => fakeExe;
@@ -1022,8 +1009,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetRuntimeRestartStateForTest();
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
@@ -1042,7 +1028,7 @@ namespace OLock.Tests
 
             try
             {
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Program.updatedProcessStabilityProbeMs = 0;
                 Program.exitForUpdateAction = () => exitCalls++;
                 Program.processStarter = psi =>
@@ -1068,7 +1054,7 @@ namespace OLock.Tests
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
             }
         }
 
@@ -1318,10 +1304,11 @@ namespace OLock.Tests
                 // 场景 2: 运行时重启探测窗口 (RuntimeRestarting) 内，并发 TryBeginUpdateActivity 必须被拒绝；
                 // 且若探测期间外部将 UpdateForm.IsApplyingUpdate 置位，返回后二次校验必须中止关停
                 bool updateAllowedDuringProbe = true;
+                Program.ProcessLifecycleState? observedStateDuringProbe = null;
                 Program.processStarter = _ =>
                 {
                     starterCalls++;
-                    Assert.Equal(Program.ProcessLifecycleState.RuntimeRestarting, Program.LifecycleState);
+                    observedStateDuringProbe = Program.LifecycleState;
                     updateAllowedDuringProbe = Program.TryBeginUpdateActivity();
                     UpdateForm.NotifyApplyStateChanged(true);
                     return Process.GetCurrentProcess();
@@ -1336,6 +1323,7 @@ namespace OLock.Tests
                     UpdateForm.NotifyApplyStateChanged(false);
                 }
 
+                Assert.Equal(Program.ProcessLifecycleState.RuntimeRestarting, observedStateDuringProbe);
                 Assert.False(updateAllowedDuringProbe);
                 Assert.Equal(1, starterCalls);
                 Assert.Equal(0, exitCalls);
@@ -1354,6 +1342,142 @@ namespace OLock.Tests
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;
                 Program.exitForUpdateAction = prevExitAction;
                 Program.ResetLifecycleStateForTest();
+                Logging.SwapLogFilePath(prevLogPath);
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void TryRestartForRuntimeRefresh_WhenAbortedAfterProbe_TerminatesSpawnedChildProcessAndChecksDrill()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_m2_abort_kill_{Guid.NewGuid():N}.log");
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m2_abort_kill_{Guid.NewGuid():N}.exe");
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevConfig = Program.config;
+            var prevMonitor = Program.monitor;
+            var prevTimer = Program.monitorTimer;
+            var prevExecutor = Program.lockExecutor;
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExitAction = Program.exitForUpdateAction;
+            using var testTimer = new System.Windows.Forms.Timer();
+            int? childPid1 = null;
+            int? childPid2 = null;
+            int exitCalls = 0;
+
+            static bool IsProcessExited(int pid)
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    return p.HasExited;
+                }
+                catch (ArgumentException)
+                {
+                    return true;
+                }
+            }
+
+            try
+            {
+                File.WriteAllText(fakeExe, "placeholder");
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Program.monitor = new MonitorStateMachine(Program.config, _ => { }, _ => { });
+                Program.monitorTimer = testTimer;
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 80;
+                Program.exitForUpdateAction = () => exitCalls++;
+
+                // 场景 1 (M2): 探测期间外部切入更新替换态 -> 中止关停并立即终止已拉起的真实子进程
+                Program.processStarter = _ =>
+                {
+                    var proc = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/D /C ping 127.0.0.1 -n 10 >nul",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    childPid1 = proc?.Id;
+                    UpdateForm.NotifyApplyStateChanged(true);
+                    return proc;
+                };
+
+                try
+                {
+                    Assert.False(Program.TryRestartForRuntimeRefresh("abort-kill-apply"));
+                }
+                finally
+                {
+                    UpdateForm.NotifyApplyStateChanged(false);
+                }
+
+                Assert.NotNull(childPid1);
+                Assert.True(IsProcessExited(childPid1!.Value), "Aborted runtime-restart child process must be terminated");
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                // 场景 2 (M2): 探测期间进入断开演练 (drillActive) -> 二次复检同样中止关停并终止子进程
+                Program.processStarter = _ =>
+                {
+                    var proc = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/D /C ping 127.0.0.1 -n 10 >nul",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    childPid2 = proc?.Id;
+                    Program.StartDrill();
+                    return proc;
+                };
+
+                try
+                {
+                    Assert.False(Program.TryRestartForRuntimeRefresh("abort-kill-drill"));
+                }
+                finally
+                {
+                    if (Program.DrillActive)
+                        Program.EndDrill(waitReconnect: false);
+                }
+
+                Assert.NotNull(childPid2);
+                Assert.True(IsProcessExited(childPid2!.Value), "Child process spawned before drill abort must be terminated");
+                Assert.Equal(0, exitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Contains(lines, l => l.Contains("ERROR:") && l.Contains("Aborted runtime refresh shutdown") && l.Contains("abort-kill-drill"));
+            }
+            finally
+            {
+                KillProcessIfAlive(childPid1);
+                KillProcessIfAlive(childPid2);
+                if (Program.DrillActive)
+                    Program.EndDrill(waitReconnect: false);
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExitAction;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                testTimer.Stop();
+                Program.monitorTimer = prevTimer;
+                Program.monitor = prevMonitor;
+                Program.config = prevConfig;
+                Program.lockExecutor = prevExecutor;
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
