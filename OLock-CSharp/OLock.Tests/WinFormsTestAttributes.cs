@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
@@ -67,16 +68,19 @@ namespace OLock.Tests
             public ScopeBox(WinFormsAutoInstallScope scope) => Scope = scope;
         }
 
-        private ScopeBox? activeScope;
+        // xUnit 2.5.3 对同一 [Theory] 的多条数据行会复用同一个特性实例；
+        // 使用 AsyncLocal 按逻辑执行流隔离作用域，避免并发数据行互相覆盖。
+        private readonly AsyncLocal<ScopeBox?> activeScope = new();
 
         public override void Before(MethodInfo methodUnderTest)
         {
-            Interlocked.Exchange(ref activeScope, new ScopeBox(WinFormsAutoInstallScope.Enter()));
+            activeScope.Value = new ScopeBox(WinFormsAutoInstallScope.Enter());
         }
 
         public override void After(MethodInfo methodUnderTest)
         {
-            var box = Interlocked.Exchange(ref activeScope, null);
+            var box = activeScope.Value;
+            activeScope.Value = null;
             if (box != null)
             {
                 box.Scope.Dispose();
@@ -140,6 +144,8 @@ namespace OLock.Tests
             this.inner = inner;
         }
 
+        internal SynchronizationContext? InnerContextForTest => inner;
+
         public override void Post(SendOrPostCallback d, object? state)
         {
             if (inner != null)
@@ -160,30 +166,65 @@ namespace OLock.Tests
 
         public override void OperationCompleted() => inner?.OperationCompleted();
 
+        // 保留原始 inner 引用，避免调用 inner?.CreateCopy() 将未重写 CreateCopy 的 MaxConcurrencySyncContext 降级为基类 SynchronizationContext
         public override SynchronizationContext CreateCopy()
-            => new AutoInstallDisablingSyncContext(inner?.CreateCopy());
+            => new AutoInstallDisablingSyncContext(inner);
 
         private void ExecuteWithAutoInstallDisabled(SendOrPostCallback d, object? state)
         {
             var prevCtx = SynchronizationContext.Current;
-            bool prevAutoInstall = WindowsFormsSynchronizationContext.AutoInstall;
-            SynchronizationContext.SetSynchronizationContext(this);
-            WindowsFormsSynchronizationContext.AutoInstall = false;
-            try
+            using (WinFormsAutoInstallScope.Enter())
             {
-                d(state);
+                SynchronizationContext.SetSynchronizationContext(this);
+                try
+                {
+                    d(state);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(
+                        prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx);
+                }
             }
-            finally
+        }
+    }
+
+    // 线程安全的延迟同步上下文：基于 ConcurrentQueue 暂存 Post 回调，供测试在断言时机主动 FlushAll() 消费，
+    // 便于在多测试文件间共享，消除后台线程并发 Post 的队列竞态。
+    internal sealed class SharedDeferredSyncContext : SynchronizationContext
+    {
+        private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> queue = new();
+
+        public int PendingCount => queue.Count;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            ArgumentNullException.ThrowIfNull(d);
+            queue.Enqueue((d, state));
+        }
+
+        public override void Send(SendOrPostCallback d, object? state)
+        {
+            ArgumentNullException.ThrowIfNull(d);
+            d(state);
+        }
+
+        public override SynchronizationContext CreateCopy() => this;
+
+        public void FlushAll()
+        {
+            while (queue.TryDequeue(out var item))
             {
-                WindowsFormsSynchronizationContext.AutoInstall = prevAutoInstall;
-                SynchronizationContext.SetSynchronizationContext(
-                    prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx);
+                item.Callback(item.State);
             }
         }
     }
 
     internal sealed class WinFormsSafeTestAssemblyRunner : XunitTestAssemblyRunner
     {
+        private SynchronizationContext? previousSyncContext;
+        private bool installedSyncContext;
+
         public WinFormsSafeTestAssemblyRunner(
             ITestAssembly testAssembly,
             IEnumerable<IXunitTestCase> testCases,
@@ -194,12 +235,45 @@ namespace OLock.Tests
         {
         }
 
+        internal void InvokeSetupSyncContextForTest(int maxParallelThreads)
+            => SetupSyncContext(maxParallelThreads);
+
         protected override void SetupSyncContext(int maxParallelThreads)
         {
+            previousSyncContext = SynchronizationContext.Current;
             base.SetupSyncContext(maxParallelThreads);
             var current = SynchronizationContext.Current;
-            if (current != null && current is not AutoInstallDisablingSyncContext)
-                SynchronizationContext.SetSynchronizationContext(new AutoInstallDisablingSyncContext(current));
+            if (current is not AutoInstallDisablingSyncContext)
+            {
+                // 即使 current == null（如 maxParallelThreads <= 0），也安装包装上下文以保护全部 async 延续
+                SynchronizationContext.SetSynchronizationContext(
+                    new AutoInstallDisablingSyncContext(current is WindowsFormsSynchronizationContext ? null : current));
+                installedSyncContext = true;
+            }
+        }
+
+        protected override Task BeforeTestAssemblyFinishedAsync()
+        {
+            RestoreAssemblySyncContextIfInstalled();
+            return base.BeforeTestAssemblyFinishedAsync();
+        }
+
+        public override void Dispose()
+        {
+            RestoreAssemblySyncContextIfInstalled();
+            base.Dispose();
+        }
+
+        private void RestoreAssemblySyncContextIfInstalled()
+        {
+            if (!installedSyncContext)
+                return;
+            installedSyncContext = false;
+            if (SynchronizationContext.Current is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext)
+            {
+                SynchronizationContext.SetSynchronizationContext(
+                    previousSyncContext is WindowsFormsSynchronizationContext ? null : previousSyncContext);
+            }
         }
 
         protected override Task<RunSummary> RunTestCollectionAsync(
@@ -296,30 +370,34 @@ namespace OLock.Tests
         {
         }
 
-        protected override async Task<RunSummary> RunTestCaseAsync(IXunitTestCase testCase)
+        // 刻意保持非 async：仅包裹同步启动调用，确保进入线程在返回 pending Task 前立即恢复
+        // [ThreadStatic] AutoInstall 与原同步上下文，避免非并行模式下切线程导致进入线程永久泄漏 AutoInstall == false；
+        // 所有 async 延续由捕获到的 AutoInstallDisablingSyncContext 逐回调隔离。
+        protected override Task<RunSummary> RunTestCaseAsync(IXunitTestCase testCase)
         {
             WinFormsSafeTestFramework.MarkRunnerActive();
-            var scope = WinFormsAutoInstallScope.Enter();
             SynchronizationContext? prevCtx = SynchronizationContext.Current;
             bool installedSyncContext = prevCtx is not AutoInstallDisablingSyncContext;
-            if (installedSyncContext)
-            {
-                SynchronizationContext.SetSynchronizationContext(
-                    new AutoInstallDisablingSyncContext(prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx));
-            }
-
-            try
-            {
-                return await base.RunTestCaseAsync(testCase);
-            }
-            finally
+            using (WinFormsAutoInstallScope.Enter())
             {
                 if (installedSyncContext)
                 {
                     SynchronizationContext.SetSynchronizationContext(
-                        prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx);
+                        new AutoInstallDisablingSyncContext(prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx));
                 }
-                scope.Dispose();
+
+                try
+                {
+                    return base.RunTestCaseAsync(testCase);
+                }
+                finally
+                {
+                    if (installedSyncContext)
+                    {
+                        SynchronizationContext.SetSynchronizationContext(
+                            prevCtx is WindowsFormsSynchronizationContext ? null : prevCtx);
+                    }
+                }
             }
         }
     }

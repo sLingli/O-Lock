@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using OLock;
+using Xunit.Abstractions;
+using Xunit.Sdk;
 
 namespace OLock.Tests
 {
@@ -364,25 +366,32 @@ namespace OLock.Tests
                 Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
                 Assert.Same(sentinelCtx, SynchronizationContext.Current);
 
-                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-                Assert.IsType<WindowsFormsSynchronizationContext>(SynchronizationContext.Current);
+                using (var strayCtxA = new WindowsFormsSynchronizationContext())
+                {
+                    SynchronizationContext.SetSynchronizationContext(strayCtxA);
+                    Assert.IsType<WindowsFormsSynchronizationContext>(SynchronizationContext.Current);
 
-                attr.After(method);
-                Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
-                Assert.Same(sentinelCtx, SynchronizationContext.Current);
+                    attr.After(method);
+                    Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
+                    Assert.Same(sentinelCtx, SynchronizationContext.Current);
+                }
 
                 // 分支 B：若进入 Before 前已有残留 WindowsFormsSynchronizationContext，Before 立即清理且 After 不回填脏上下文
-                WindowsFormsSynchronizationContext.AutoInstall = true;
-                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                using (var strayCtxB1 = new WindowsFormsSynchronizationContext())
+                using (var strayCtxB2 = new WindowsFormsSynchronizationContext())
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = true;
+                    SynchronizationContext.SetSynchronizationContext(strayCtxB1);
 
-                attr.Before(method);
-                Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
-                Assert.Null(SynchronizationContext.Current);
+                    attr.Before(method);
+                    Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+                    Assert.Null(SynchronizationContext.Current);
 
-                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-                attr.After(method);
-                Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
-                Assert.Null(SynchronizationContext.Current);
+                    SynchronizationContext.SetSynchronizationContext(strayCtxB2);
+                    attr.After(method);
+                    Assert.True(WindowsFormsSynchronizationContext.AutoInstall);
+                    Assert.Null(SynchronizationContext.Current);
+                }
             }
             finally
             {
@@ -413,11 +422,12 @@ namespace OLock.Tests
 
                 var otherThread = new Thread(() =>
                 {
+                    using var strayCtx = new WindowsFormsSynchronizationContext();
                     try
                     {
                         otherThreadId = Environment.CurrentManagedThreadId;
                         WindowsFormsSynchronizationContext.AutoInstall = false;
-                        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                        SynchronizationContext.SetSynchronizationContext(strayCtx);
 
                         attr.After(method);
 
@@ -449,6 +459,304 @@ namespace OLock.Tests
                 WindowsFormsSynchronizationContext.AutoInstall = originalAutoInstall;
                 SynchronizationContext.SetSynchronizationContext(originalCtx);
             }
+        }
+
+        [Fact]
+        public async Task AutoInstallDisablingSyncContext_WithNullInner_ProtectsContinuationsWithoutLeakingEntryThread()
+        {
+            bool? entryThreadAutoInstallAfterKickoff = null;
+            SynchronizationContext? entryThreadCtxAfterKickoff = null;
+            bool? autoInstallBeforeAwait = null;
+            bool? autoInstallAfterYield = null;
+            bool? autoInstallAfterDelay = null;
+            bool? autoInstallInsideSend = null;
+            bool? autoInstallAfterSend = null;
+            bool? strayContextAvoided = null;
+            Task? asyncWork = null;
+            Exception? entryThreadError = null;
+
+            var entryThread = new Thread(() =>
+            {
+                bool prevAuto = WindowsFormsSynchronizationContext.AutoInstall;
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                try
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = true;
+                    SynchronizationContext.SetSynchronizationContext(null);
+
+                    var nullInnerCtx = new AutoInstallDisablingSyncContext(null);
+                    nullInnerCtx.Send(_ =>
+                    {
+                        autoInstallInsideSend = WindowsFormsSynchronizationContext.AutoInstall;
+                    }, null);
+                    autoInstallAfterSend = WindowsFormsSynchronizationContext.AutoInstall;
+
+                    async Task RunAsyncBody()
+                    {
+                        autoInstallBeforeAwait = WindowsFormsSynchronizationContext.AutoInstall;
+                        await Task.Yield();
+                        autoInstallAfterYield = WindowsFormsSynchronizationContext.AutoInstall;
+                        await Task.Delay(1);
+                        autoInstallAfterDelay = WindowsFormsSynchronizationContext.AutoInstall;
+                        using var control = new Control();
+                        _ = control.Handle;
+                        strayContextAvoided = SynchronizationContext.Current is not WindowsFormsSynchronizationContext;
+                    }
+
+                    // 模拟非 async RunTestCaseAsync 的同步启动边界：
+                    // 在 pending Task 返回给调用方之前，进入线程 T1 必须立即恢复 AutoInstall=true 与原同步上下文
+                    using (WinFormsAutoInstallScope.Enter())
+                    {
+                        SynchronizationContext.SetSynchronizationContext(nullInnerCtx);
+                        try
+                        {
+                            asyncWork = RunAsyncBody();
+                        }
+                        finally
+                        {
+                            SynchronizationContext.SetSynchronizationContext(null);
+                        }
+                    }
+
+                    entryThreadAutoInstallAfterKickoff = WindowsFormsSynchronizationContext.AutoInstall;
+                    entryThreadCtxAfterKickoff = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    entryThreadError = ex;
+                }
+                finally
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = prevAuto;
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+
+            entryThread.Start();
+            Assert.True(entryThread.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(entryThreadError);
+            Assert.NotNull(asyncWork);
+            await asyncWork!.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(autoInstallInsideSend);
+            Assert.True(autoInstallAfterSend);
+            Assert.False(autoInstallBeforeAwait);
+            Assert.False(autoInstallAfterYield);
+            Assert.False(autoInstallAfterDelay);
+            Assert.True(strayContextAvoided);
+            Assert.True(entryThreadAutoInstallAfterKickoff);
+            Assert.Null(entryThreadCtxAfterKickoff);
+        }
+
+        [Fact]
+        public void WinFormsSafeTestAssemblyRunner_SetupSyncContextWithNullCurrent_InstallsWrapperAndRestoresOnDispose()
+        {
+            SynchronizationContext? installed = null;
+            SynchronizationContext? innerOfInstalled = null;
+            SynchronizationContext? afterDispose = null;
+            Exception? threadError = null;
+
+            var t = new Thread(() =>
+            {
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(null);
+                    var assemblyInfo = Reflector.Wrap(typeof(AppConfigTests).Assembly);
+                    var testAssembly = new TestAssembly(assemblyInfo);
+                    using (var runner = new WinFormsSafeTestAssemblyRunner(
+                        testAssembly,
+                        Array.Empty<IXunitTestCase>(),
+                        new NullMessageSink(),
+                        new NullMessageSink(),
+                        new NullExecutionOptions()))
+                    {
+                        // maxParallelThreads <= 0 时，base.SetupSyncContext 不安装 MaxConcurrencySyncContext，保持 Current == null
+                        runner.InvokeSetupSyncContextForTest(maxParallelThreads: -1);
+                        installed = SynchronizationContext.Current;
+                        innerOfInstalled = (installed as AutoInstallDisablingSyncContext)?.InnerContextForTest;
+                    }
+                    afterDispose = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    threadError = ex;
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+
+            t.Start();
+            Assert.True(t.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(threadError);
+            Assert.IsType<AutoInstallDisablingSyncContext>(installed);
+            Assert.Null(innerOfInstalled);
+            Assert.Null(afterDispose);
+        }
+
+        [Fact]
+        public void DisableWinFormsAutoInstallAttribute_ConcurrentTheoryRows_IsolateScopesPerExecutionFlow()
+        {
+            MethodInfo method = typeof(AppConfigTests).GetMethod(
+                nameof(DisableWinFormsAutoInstallAttribute_ConcurrentTheoryRows_IsolateScopesPerExecutionFlow))!;
+            // 同一特性实例模拟 xUnit 2.5.3 对 [Theory] 多条数据行的复用
+            var sharedAttr = new DisableWinFormsAutoInstallAttribute();
+            using var bothEntered = new Barrier(2);
+            using var row1Done = new ManualResetEventSlim(false);
+
+            bool? row1AutoAfter = null;
+            bool? row2AutoAfter = null;
+            SynchronizationContext? row1CtxAfter = null;
+            SynchronizationContext? row2CtxAfter = null;
+            var sentinel1 = new SynchronizationContext();
+            var sentinel2 = new SynchronizationContext();
+            Exception? row1Error = null;
+            Exception? row2Error = null;
+
+            var t1 = new Thread(() =>
+            {
+                bool prevAuto = WindowsFormsSynchronizationContext.AutoInstall;
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                using var strayWfCtx = new WindowsFormsSynchronizationContext();
+                try
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = true;
+                    SynchronizationContext.SetSynchronizationContext(sentinel1);
+                    sharedAttr.Before(method);
+                    Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+
+                    // 等待行 2 也完成 Before，确保两个数据行并发重叠
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(5));
+
+                    SynchronizationContext.SetSynchronizationContext(strayWfCtx);
+                    sharedAttr.After(method);
+                    row1AutoAfter = WindowsFormsSynchronizationContext.AutoInstall;
+                    row1CtxAfter = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    row1Error = ex;
+                }
+                finally
+                {
+                    row1Done.Set();
+                    WindowsFormsSynchronizationContext.AutoInstall = prevAuto;
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+
+            var t2 = new Thread(() =>
+            {
+                bool prevAuto = WindowsFormsSynchronizationContext.AutoInstall;
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                using var strayWfCtx = new WindowsFormsSynchronizationContext();
+                try
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = false;
+                    SynchronizationContext.SetSynchronizationContext(sentinel2);
+                    sharedAttr.Before(method);
+                    Assert.False(WindowsFormsSynchronizationContext.AutoInstall);
+
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(5));
+                    Assert.True(row1Done.Wait(TimeSpan.FromSeconds(5)));
+
+                    SynchronizationContext.SetSynchronizationContext(strayWfCtx);
+                    sharedAttr.After(method);
+                    row2AutoAfter = WindowsFormsSynchronizationContext.AutoInstall;
+                    row2CtxAfter = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    row2Error = ex;
+                }
+                finally
+                {
+                    WindowsFormsSynchronizationContext.AutoInstall = prevAuto;
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+
+            t1.Start();
+            t2.Start();
+            Assert.True(t1.Join(TimeSpan.FromSeconds(5)));
+            Assert.True(t2.Join(TimeSpan.FromSeconds(5)));
+
+            Assert.Null(row1Error);
+            Assert.Null(row2Error);
+            Assert.True(row1AutoAfter);
+            Assert.Same(sentinel1, row1CtxAfter);
+            Assert.False(row2AutoAfter);
+            Assert.Same(sentinel2, row2CtxAfter);
+        }
+
+        [Fact]
+        public void AutoInstallDisablingSyncContext_CreateCopy_PreservesInnerContextWithoutDowngrade()
+        {
+            var customInner = new NoCreateCopySyncContext();
+            var wrapper = new AutoInstallDisablingSyncContext(customInner);
+
+            var copy = Assert.IsType<AutoInstallDisablingSyncContext>(wrapper.CreateCopy());
+            Assert.Same(customInner, copy.InnerContextForTest);
+            Assert.IsType<NoCreateCopySyncContext>(copy.InnerContextForTest);
+
+            var nullWrapper = new AutoInstallDisablingSyncContext(null);
+            var nullCopy = Assert.IsType<AutoInstallDisablingSyncContext>(nullWrapper.CreateCopy());
+            Assert.Null(nullCopy.InnerContextForTest);
+        }
+
+        [Fact]
+        public async Task SharedDeferredSyncContext_HandlesConcurrentPostsAndFlushesAll()
+        {
+            var deferred = new SharedDeferredSyncContext();
+            Assert.Same(deferred, deferred.CreateCopy());
+
+            const int producerCount = 4;
+            const int itemsPerProducer = 25;
+            int executed = 0;
+
+            Task[] producers = new Task[producerCount];
+            for (int p = 0; p < producerCount; p++)
+            {
+                producers[p] = Task.Run(() =>
+                {
+                    for (int i = 0; i < itemsPerProducer; i++)
+                    {
+                        deferred.Post(_ => Interlocked.Increment(ref executed), null);
+                    }
+                });
+            }
+
+            await Task.WhenAll(producers);
+            Assert.Equal(producerCount * itemsPerProducer, deferred.PendingCount);
+            Assert.Equal(0, Volatile.Read(ref executed));
+
+            deferred.FlushAll();
+            Assert.Equal(0, deferred.PendingCount);
+            Assert.Equal(producerCount * itemsPerProducer, Volatile.Read(ref executed));
+        }
+
+        private sealed class NoCreateCopySyncContext : SynchronizationContext
+        {
+        }
+
+        private sealed class NullExecutionOptions : ITestFrameworkExecutionOptions
+        {
+            public TValue GetValue<TValue>(string name) => default!;
+            public void SetValue<TValue>(string name, TValue value) { }
         }
     }
 
