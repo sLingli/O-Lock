@@ -73,11 +73,13 @@ namespace OLock
         private static readonly HttpClient apiHttpClient = CreateHttpClient(forGitHubApi: true);
         private static readonly HttpClient downloadHttpClient = CreateHttpClient(forGitHubApi: false);
 
-        // 测试注入钩子：默认直连 apiHttpClient / JsonDocument.Parse / ZipFile.ExtractToDirectory
+        // 测试注入钩子：默认直连 apiHttpClient / JsonDocument.Parse / ZipFile.ExtractToDirectory / File.Move
         internal static Func<string, CancellationToken, Task<HttpResponseMessage>> releaseApiGetAsync =
             (url, ct) => apiHttpClient.GetAsync(url, HttpCompletionOption.ResponseContentRead, ct);
         internal static Func<string, JsonDocument> jsonDocumentParser = json => JsonDocument.Parse(json);
         internal static Action<string, string> zipExtractor = ExtractZipToDirectory;
+        internal static Action<string, string> fileMover = File.Move;
+        internal static Action<string, string> fallbackUpdaterLauncher = LaunchFallbackUpdaterScript;
 
         private static void ExtractZipToDirectory(string zipPath, string extractDir)
             => ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
@@ -604,7 +606,6 @@ namespace OLock
             Func<bool>? tryEnterApplyPhase = null)
         {
             bool acquiredUpdateActivity = false;
-            bool handedOffToApply = false;
             string? stagingDir = null;
 
             try
@@ -687,13 +688,12 @@ namespace OLock
                     return downloadedZip;
                 }, cancellationToken);
 
-                handedOffToApply = true;
                 await ApplyDownloadedZipAsync(zipPath, currentExePath, localStagingDir, cancellationToken, tryEnterApplyPhase);
             }
             finally
             {
-                if (!handedOffToApply)
-                    TryDeleteDirectory(stagingDir);
+                // ApplyDownloadedZipAsync 已 await 完成或提前中止，此处幂等兜底清理暂存目录，杜绝残留
+                TryDeleteDirectory(stagingDir);
                 if (acquiredUpdateActivity)
                     EndUpdateActivity();
             }
@@ -708,6 +708,7 @@ namespace OLock
             Func<bool>? tryEnterApplyPhase = null)
         {
             bool acquiredUpdateActivity = false;
+            int acquiredLocalApplyPhase = 0;
             bool stagingCleaned = false;
 
             try
@@ -739,8 +740,17 @@ namespace OLock
 
                     // 进入不可逆替换阶段前最后一次原子检查取消/关窗闸门与进程生命周期状态
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (tryEnterApplyPhase != null && !tryEnterApplyPhase())
-                        throw new OperationCanceledException(cancellationToken);
+                    if (tryEnterApplyPhase != null)
+                    {
+                        if (!tryEnterApplyPhase())
+                            throw new OperationCanceledException(cancellationToken);
+                    }
+                    else
+                    {
+                        if (!TryEnterUpdateApplyPhase())
+                            throw new OperationCanceledException(cancellationToken);
+                        Volatile.Write(ref acquiredLocalApplyPhase, 1);
+                    }
                     if (LifecycleState != ProcessLifecycleState.Updating || IsShuttingDown)
                         throw new OperationCanceledException(cancellationToken);
 
@@ -749,23 +759,67 @@ namespace OLock
                     TryDeleteFile(oldPath);
 
                     bool inPlace = false;
+                    bool movedOriginalToOld = false;
+                    bool rollbackFailed = false;
                     try
                     {
-                        File.Move(currentExePath, oldPath);
+                        fileMover(currentExePath, oldPath);
+                        movedOriginalToOld = true;
                         try
                         {
-                            File.Move(newExePath, currentExePath);
+                            fileMover(newExePath, currentExePath);
                             inPlace = true;
                         }
-                        catch
+                        catch (Exception moveNewEx)
                         {
                             // 移入新文件失败时立即回滚原可执行文件，保证目录始终可启动
-                            if (!File.Exists(currentExePath) && File.Exists(oldPath))
-                                File.Move(oldPath, currentExePath);
+                            Exception? rollbackEx = null;
+                            bool restoredOriginal = false;
+                            if (File.Exists(oldPath))
+                            {
+                                try
+                                {
+                                    if (File.Exists(currentExePath))
+                                    {
+                                        string failedPath = currentExePath + ".failed";
+                                        TryDeleteFile(failedPath);
+                                        fileMover(currentExePath, failedPath);
+                                        fileMover(oldPath, currentExePath);
+                                        TryDeleteFile(failedPath);
+                                    }
+                                    else
+                                    {
+                                        fileMover(oldPath, currentExePath);
+                                    }
+                                    restoredOriginal = File.Exists(currentExePath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    rollbackEx = ex;
+                                    LogError("Update", $"Failed to rollback original executable from '{oldPath}' to '{currentExePath}': {Describe(ex)}");
+                                }
+                            }
+                            else
+                            {
+                                LogError("Update", $"Rollback failed during in-place replace: expected backup '{oldPath}' no longer exists");
+                            }
+
+                            if (movedOriginalToOld && (rollbackEx != null || !restoredOriginal || !File.Exists(currentExePath)))
+                            {
+                                pendingManualRecovery = true;
+                                rollbackFailed = true;
+                                string backupHint = File.Exists(oldPath)
+                                    ? $"Original backup is preserved at '{oldPath}'."
+                                    : $"Expected backup '{oldPath}' was missing.";
+                                throw new IOException(
+                                    $"In-place executable replacement failed ({moveNewEx.Message}) and automatic rollback failed. {backupHint}",
+                                    rollbackEx ?? moveNewEx);
+                            }
+
                             throw;
                         }
                     }
-                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    catch (Exception ex) when (!rollbackFailed && (ex is IOException || ex is UnauthorizedAccessException))
                     {
                         LogInfo("Update", $"In-place rename blocked ({ex.Message}), falling back to helper script");
                     }
@@ -781,7 +835,7 @@ namespace OLock
                     File.Copy(newExePath, pendingExePath, overwrite: true);
                     TryDeleteDirectory(stagingDir);
 
-                    LaunchFallbackUpdaterScript(pendingExePath, currentExePath);
+                    fallbackUpdaterLauncher(pendingExePath, currentExePath);
                     return (false, oldPath);
                 }, cancellationToken);
                 stagingCleaned = true;
@@ -816,6 +870,8 @@ namespace OLock
             {
                 if (!stagingCleaned)
                     TryDeleteDirectory(stagingDir);
+                if (Interlocked.Exchange(ref acquiredLocalApplyPhase, 0) == 1)
+                    ExitUpdateApplyPhase();
                 if (acquiredUpdateActivity)
                     EndUpdateActivity();
             }
