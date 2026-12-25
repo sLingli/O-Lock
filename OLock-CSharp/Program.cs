@@ -912,14 +912,14 @@ namespace OLock
             ScheduleForcedExitWatchdog();
         };
 
-        private static void LaunchAndProbeReplacementProcess(string exePath, string arguments, string processLabel)
+        private static Process LaunchAndProbeReplacementProcess(string exePath, string arguments, string processLabel)
         {
             // 先拉起新进程（--updated / --runtime-restart 最多等待 10s 接管单实例锁），短时探测 400ms 排除缺运行时/单文件解包失败/被杀软强杀导致的早退，
             // 确认稳定存活后再销毁旧进程托盘与监控，避免新实例启动失败时旧进程变成无托盘孤儿
             string? workingDir = Path.GetDirectoryName(exePath);
             if (string.IsNullOrWhiteSpace(workingDir))
                 workingDir = AppContext.BaseDirectory;
-            using var started = processStarter(new ProcessStartInfo
+            Process? started = processStarter(new ProcessStartInfo
             {
                 FileName = exePath,
                 Arguments = arguments,
@@ -929,14 +929,41 @@ namespace OLock
             if (started == null)
                 throw new InvalidOperationException($"Failed to start {processLabel}: {exePath}");
 
-            if (updatedProcessStabilityProbeMs > 0 && started.WaitForExit(updatedProcessStabilityProbeMs))
-                throw new InvalidOperationException($"{processLabel} exited immediately with exit code {started.ExitCode}.");
+            try
+            {
+                if (updatedProcessStabilityProbeMs > 0 && started.WaitForExit(updatedProcessStabilityProbeMs))
+                    throw new InvalidOperationException($"{processLabel} exited immediately with exit code {started.ExitCode}.");
+                return started;
+            }
+            catch
+            {
+                try { started.Dispose(); } catch { }
+                throw;
+            }
+        }
+
+        private static void TryTerminateAbortedReplacementProcess(Process started, string reason)
+        {
+            try
+            {
+                if (started.Id != Environment.ProcessId && !started.HasExited)
+                {
+                    started.Kill(entireProcessTree: true);
+                    started.WaitForExit(2000);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("App", $"Failed to terminate aborted runtime-restart child process ({reason}): {Describe(ex)}");
+            }
         }
 
         internal static void RestartIntoUpdatedExecutable(string exePath)
         {
             LogInfo("Update", $"Restarting into updated executable: {exePath}");
-            LaunchAndProbeReplacementProcess(exePath, UpdatedRestartArg, "Updated executable");
+            using (LaunchAndProbeReplacementProcess(exePath, UpdatedRestartArg, "Updated executable"))
+            {
+            }
             ShutdownForExit();
             ReleaseSingleInstanceMutex();
             exitForUpdateAction();
@@ -944,7 +971,7 @@ namespace OLock
 
         internal static bool TryRestartForRuntimeRefresh(string reason)
         {
-            if (isShuttingDown || drillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+            if (isShuttingDown || drillActive || IsApplyingUpdate || UpdateService.PendingManualRecovery)
                 return false;
 
             if (!IsOnMainUiThread())
@@ -961,7 +988,7 @@ namespace OLock
             {
                 if (isShuttingDown
                     || drillActive
-                    || UpdateForm.IsApplyingUpdate
+                    || activeApplyCount > 0
                     || UpdateService.PendingManualRecovery
                     || lifecycleState != ProcessLifecycleState.Idle
                     || activeUpdateCount > 0
@@ -984,25 +1011,38 @@ namespace OLock
                 }
 
                 LogInfo("App", $"Shared .NET runtime files missing ({reason}), restarting onto current runtime: {exePath}");
-                LaunchAndProbeReplacementProcess(exePath, RuntimeRestartArg, "Runtime-refreshed executable");
+                using Process started = LaunchAndProbeReplacementProcess(exePath, RuntimeRestartArg, "Runtime-refreshed executable");
 
-                // 400ms 探测返回后再次原子校验生命周期与自更新状态，杜绝探测窗口内被并发更新打断或误杀
+                // 400ms 探测返回后再次原子校验生命周期、演练与自更新状态，锁内严禁日志 I/O 或进程操作
+                bool abortedAfterProbe = false;
                 lock (lifecycleGate)
                 {
                     if (lifecycleState != ProcessLifecycleState.RuntimeRestarting
                         || isShuttingDown
+                        || drillActive
                         || activeUpdateCount > 0
-                        || UpdateForm.IsApplyingUpdate
+                        || activeApplyCount > 0
                         || UpdateService.PendingManualRecovery)
                     {
-                        LogError("App", $"Aborted runtime refresh shutdown ({reason}) because lifecycle or update state changed during startup probe");
+                        abortedAfterProbe = true;
                         if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
-                            lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
-                        return false;
+                            lifecycleState = (activeUpdateCount > 0 || activeApplyCount > 0)
+                                ? ProcessLifecycleState.Updating
+                                : ProcessLifecycleState.Idle;
                     }
-                    lifecycleState = ProcessLifecycleState.ShuttingDown;
-                    isShuttingDown = true;
-                    committedToShutdown = true;
+                    else
+                    {
+                        lifecycleState = ProcessLifecycleState.ShuttingDown;
+                        isShuttingDown = true;
+                        committedToShutdown = true;
+                    }
+                }
+
+                if (abortedAfterProbe)
+                {
+                    TryTerminateAbortedReplacementProcess(started, reason);
+                    LogError("App", $"Aborted runtime refresh shutdown ({reason}) because lifecycle, drill, or update state changed during startup probe");
+                    return false;
                 }
 
                 ShutdownForExit();
