@@ -14,11 +14,15 @@ namespace OLock
     {
         private static Form? activeForm;
 
-        // 测试注入钩子：默认直连真实 WinForms 窗体与 ToolTip 构造
+        // 测试注入钩子：默认直连真实 WinForms 窗体、ToolTip 构造与 Show 展示
         internal static Func<bool, Form> settingsFormFactory = activate => new SettingsDialogForm(activate);
         internal static Func<ToolTip> toolTipFactory = () => new ToolTip();
+        internal static Action<Form> showFormAction = form => form.Show();
 
         internal static Form? ActiveFormForTest => activeForm;
+
+        internal static bool HasDisposeFinallyForTest(Form? form)
+            => form is SettingsDialogForm dialogForm && dialogForm.HasDisposeFinallyForTest;
 
         internal static void ResetSettingsFormStateForTest()
         {
@@ -30,12 +34,14 @@ namespace OLock
             }
             settingsFormFactory = activate => new SettingsDialogForm(activate);
             toolTipFactory = () => new ToolTip();
+            showFormAction = form => form.Show();
         }
 
         private sealed class SettingsDialogForm : Form
         {
             private readonly bool activateOnShow;
             private Action? onDisposeFinally;
+            private bool disposeEntered;
 
             protected override bool ShowWithoutActivation => !activateOnShow;
 
@@ -46,6 +52,8 @@ namespace OLock
 
             internal void AttachDisposeFinally(Action callback) => onDisposeFinally = callback;
 
+            internal bool HasDisposeFinallyForTest => onDisposeFinally != null;
+
             protected override void Dispose(bool disposing)
             {
                 if (!disposing)
@@ -54,13 +62,23 @@ namespace OLock
                     return;
                 }
 
+                if (disposeEntered)
+                    return;
+                disposeEntered = true;
+
                 try
                 {
                     base.Dispose(true);
                 }
                 finally
                 {
-                    try { onDisposeFinally?.Invoke(); } catch { }
+                    Action? callback = onDisposeFinally;
+                    onDisposeFinally = null;
+                    try { callback?.Invoke(); } catch { }
+                    if (IsHandleCreated)
+                    {
+                        try { DestroyHandle(); } catch { }
+                    }
                 }
             }
         }
@@ -245,7 +263,7 @@ namespace OLock
                 ownedForm.Disposed += (_, _) => CleanupFormOwnership();
 
                 activeForm = ownedForm;
-                ownedForm.Show();
+                showFormAction(ownedForm);
                 if (activateOnShow)
                     ownedForm.Activate();
                 form = null;

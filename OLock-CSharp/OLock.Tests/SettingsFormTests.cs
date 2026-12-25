@@ -56,12 +56,18 @@ namespace OLock.Tests
 
                 Form first = SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 Assert.Same(first, SettingsForm.ActiveFormForTest);
+                Assert.True(SettingsForm.HasDisposeFinallyForTest(first));
                 Assert.NotNull(createdTip);
                 Assert.Equal(0, createdTip!.DisposeCount);
 
-                // 直接调用 Dispose()（跳过 FormClosed）也必须清空 activeForm 并释放 ToolTip
+                // 直接调用 Dispose()（跳过 FormClosed）也必须清空 activeForm、释放 ToolTip 并置空回调引用
                 first.Dispose();
                 Assert.Null(SettingsForm.ActiveFormForTest);
+                Assert.False(SettingsForm.HasDisposeFinallyForTest(first));
+                Assert.Equal(1, createdTip.DisposeCount);
+
+                // 重复调用 Dispose() 幂等安全
+                first.Dispose();
                 Assert.Equal(1, createdTip.DisposeCount);
 
                 // 单实例槽位已释放，再次打开应创建新实例
@@ -93,12 +99,64 @@ namespace OLock.Tests
 
                 Form form = SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 Assert.Same(form, SettingsForm.ActiveFormForTest);
+                Assert.True(SettingsForm.HasDisposeFinallyForTest(form));
 
                 form.Close();
                 Assert.True(form.IsDisposed);
                 Assert.Null(SettingsForm.ActiveFormForTest);
+                Assert.False(SettingsForm.HasDisposeFinallyForTest(form));
                 Assert.NotNull(createdTip);
                 Assert.Equal(1, createdTip!.DisposeCount);
+            }
+            finally
+            {
+                SettingsForm.ResetSettingsFormStateForTest();
+                Program.config = prevConfig;
+            }
+        }
+
+        [Fact]
+        public void ShowSettingsWindow_RealSettingsDialogForm_WhenChildDisposeThrows_AttachDisposeFinallyCleansOwnershipAndNullsCallback()
+        {
+            var prevConfig = Program.config;
+            TrackingToolTip? createdTip = null;
+            try
+            {
+                SettingsForm.ResetSettingsFormStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                SettingsForm.toolTipFactory = () =>
+                {
+                    createdTip = new TrackingToolTip();
+                    return createdTip;
+                };
+
+                // 使用默认真实 SettingsDialogForm（不替换 settingsFormFactory），确保 AttachDisposeFinally 真实执行
+                Form form = SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Same(form, SettingsForm.ActiveFormForTest);
+                Assert.True(SettingsForm.HasDisposeFinallyForTest(form));
+                Assert.NotNull(createdTip);
+
+                bool disposedEventFired = false;
+                form.Disposed += (_, _) => disposedEventFired = true;
+                form.Controls.Add(new ThrowingOnDisposeControl());
+
+                // 子控件 Dispose 抛错会中断 base.Dispose(true)，跳过 Disposed 事件；
+                // 必须由 SettingsDialogForm.Dispose 的 finally 兜底清理 activeForm、ToolTip 并释放回调引用
+                Assert.Throws<InvalidOperationException>(() => form.Dispose());
+                Assert.False(disposedEventFired);
+                Assert.False(form.IsHandleCreated);
+                Assert.Null(SettingsForm.ActiveFormForTest);
+                Assert.Equal(1, createdTip!.DisposeCount);
+                Assert.False(SettingsForm.HasDisposeFinallyForTest(form));
+
+                // disposeEntered 护栏保证重复 Dispose 安全幂等、不再抛错也不重复释放
+                Assert.Null(Record.Exception(() => form.Dispose()));
+                Assert.Equal(1, createdTip.DisposeCount);
+
+                // 恢复后可正常重开新的设置窗口
+                using Form reopened = SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.NotSame(form, reopened);
+                Assert.Same(reopened, SettingsForm.ActiveFormForTest);
             }
             finally
             {
@@ -111,14 +169,15 @@ namespace OLock.Tests
         public void ShowSettingsWindow_WhenToolTipFactoryThrows_DisposesFormAndClearsActiveForm()
         {
             var prevConfig = Program.config;
-            SilentTestForm? createdForm = null;
+            Form? createdForm = null;
             try
             {
                 SettingsForm.ResetSettingsFormStateForTest();
                 Program.config = AppConfig.CreateDefault();
-                SettingsForm.settingsFormFactory = _ =>
+                var defaultFactory = SettingsForm.settingsFormFactory;
+                SettingsForm.settingsFormFactory = activate =>
                 {
-                    createdForm = new SilentTestForm();
+                    createdForm = defaultFactory(activate);
                     return createdForm;
                 };
                 SettingsForm.toolTipFactory = () => throw new InvalidOperationException("simulated tooltip failure");
@@ -146,27 +205,42 @@ namespace OLock.Tests
         public void ShowSettingsWindow_WhenMidConstructionThrowsAfterToolTipCreated_DisposesFormAndToolTipAndClearsActiveForm()
         {
             var prevConfig = Program.config;
-            FailingOnLateControlAddForm? createdForm = null;
+            Form? createdForm = null;
             TrackingToolTip? createdTip = null;
+            bool toolTipCreated = false;
+            bool threwAfterToolTip = false;
             try
             {
                 SettingsForm.ResetSettingsFormStateForTest();
                 Program.config = AppConfig.CreateDefault();
-                SettingsForm.settingsFormFactory = _ =>
+                var defaultFactory = SettingsForm.settingsFormFactory;
+                SettingsForm.settingsFormFactory = activate =>
                 {
-                    // 在 ToolTip 创建并绑定 txtAllowed 之后、Disposed 事件挂载之前抛错
-                    createdForm = new FailingOnLateControlAddForm(failOnAddIndex: 14);
-                    return createdForm;
+                    // 在真实 SettingsDialogForm 上按显式 toolTipCreated 标记在 ToolTip 创建后的首次控件添加时抛错，不依赖硬编码控件索引
+                    Form realDialog = defaultFactory(activate);
+                    createdForm = realDialog;
+                    realDialog.ControlAdded += (_, _) =>
+                    {
+                        if (toolTipCreated && !threwAfterToolTip)
+                        {
+                            threwAfterToolTip = true;
+                            throw new InvalidOperationException("simulated control add failure after ToolTip creation");
+                        }
+                    };
+                    return realDialog;
                 };
                 SettingsForm.toolTipFactory = () =>
                 {
                     createdTip = new TrackingToolTip();
+                    toolTipCreated = true;
                     return createdTip;
                 };
 
                 Assert.Throws<InvalidOperationException>(() =>
                     SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0));
 
+                Assert.True(toolTipCreated);
+                Assert.True(threwAfterToolTip);
                 Assert.NotNull(createdForm);
                 Assert.True(createdForm!.IsDisposed);
                 Assert.NotNull(createdTip);
@@ -184,16 +258,19 @@ namespace OLock.Tests
         public void ShowSettingsWindow_WhenShowThrows_ClearsActiveFormAndDisposesFormAndToolTip()
         {
             var prevConfig = Program.config;
-            FailingShowForm? createdForm = null;
+            Form? createdForm = null;
             TrackingToolTip? createdTip = null;
+            bool attachedBeforeShow = false;
             try
             {
                 SettingsForm.ResetSettingsFormStateForTest();
                 Program.config = AppConfig.CreateDefault();
-                SettingsForm.settingsFormFactory = _ =>
+                // 保持默认 settingsFormFactory 不变（真实 SettingsDialogForm），仅注入 showFormAction 模拟 Show 失败
+                SettingsForm.showFormAction = form =>
                 {
-                    createdForm = new FailingShowForm(throwOnDispose: false);
-                    return createdForm;
+                    createdForm = form;
+                    attachedBeforeShow = SettingsForm.HasDisposeFinallyForTest(form);
+                    throw new InvalidOperationException("simulated form show failure");
                 };
                 SettingsForm.toolTipFactory = () =>
                 {
@@ -204,21 +281,29 @@ namespace OLock.Tests
                 Assert.Throws<InvalidOperationException>(() =>
                     SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0));
 
+                Assert.True(attachedBeforeShow);
                 Assert.NotNull(createdForm);
                 Assert.True(createdForm!.IsDisposed);
+                Assert.False(SettingsForm.HasDisposeFinallyForTest(createdForm));
                 Assert.NotNull(createdTip);
                 Assert.Equal(1, createdTip!.DisposeCount);
                 Assert.Null(SettingsForm.ActiveFormForTest);
 
-                // 二次验证：即使 Show 抛错后的兜底 form.Dispose() 也抛错，activeForm 与 ToolTip 仍被彻底清理
-                FailingShowForm? doubleFailForm = null;
+                // 二次验证：使用真实 SettingsDialogForm，即使 Show 抛错且兜底 Dispose 期间子控件也抛错（跳过 Disposed 事件），
+                // AttachDisposeFinally 仍彻底清理 activeForm、释放 ToolTip 并置空回调引用
+                Form? doubleFailForm = null;
                 TrackingToolTip? secondTip = null;
+                bool doubleFailAttachedBeforeShow = false;
+                bool doubleFailDisposedEventFired = false;
                 try
                 {
-                    SettingsForm.settingsFormFactory = _ =>
+                    SettingsForm.showFormAction = form =>
                     {
-                        doubleFailForm = new FailingShowForm(throwOnDispose: true);
-                        return doubleFailForm;
+                        doubleFailForm = form;
+                        doubleFailAttachedBeforeShow = SettingsForm.HasDisposeFinallyForTest(form);
+                        form.Disposed += (_, _) => doubleFailDisposedEventFired = true;
+                        form.Controls.Add(new ThrowingOnDisposeControl());
+                        throw new InvalidOperationException("simulated form show failure with failing child dispose");
                     };
                     SettingsForm.toolTipFactory = () =>
                     {
@@ -229,7 +314,10 @@ namespace OLock.Tests
                     Assert.Throws<InvalidOperationException>(() =>
                         SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0));
 
+                    Assert.True(doubleFailAttachedBeforeShow);
+                    Assert.False(doubleFailDisposedEventFired);
                     Assert.NotNull(doubleFailForm);
+                    Assert.False(SettingsForm.HasDisposeFinallyForTest(doubleFailForm));
                     Assert.NotNull(secondTip);
                     Assert.Equal(1, secondTip!.DisposeCount);
                     Assert.Null(SettingsForm.ActiveFormForTest);
@@ -263,72 +351,18 @@ namespace OLock.Tests
             }
         }
 
-        private class SilentTestForm : Form
+        private sealed class ThrowingOnDisposeControl : Control
         {
-            protected override bool ShowWithoutActivation => true;
-        }
-
-        private sealed class FailingOnLateControlAddForm : SilentTestForm
-        {
-            private readonly int failOnAddIndex;
-
-            public FailingOnLateControlAddForm(int failOnAddIndex)
-            {
-                this.failOnAddIndex = failOnAddIndex;
-            }
-
-            protected override ControlCollection CreateControlsInstance()
-                => new ThrowingControlCollection(this, failOnAddIndex);
-
-            private sealed class ThrowingControlCollection : ControlCollection
-            {
-                private readonly int failOnAddIndex;
-                private int addCalls;
-
-                public ThrowingControlCollection(Form owner, int failOnAddIndex)
-                    : base(owner)
-                {
-                    this.failOnAddIndex = failOnAddIndex;
-                }
-
-                public override void Add(Control? value)
-                {
-                    addCalls++;
-                    if (addCalls == failOnAddIndex)
-                    {
-                        value?.Dispose();
-                        throw new InvalidOperationException($"simulated control add failure at #{addCalls}");
-                    }
-                    base.Add(value);
-                }
-            }
-        }
-
-        private sealed class FailingShowForm : SilentTestForm
-        {
-            private readonly bool throwOnDispose;
-            private bool disposeFailedOnce;
-
-            public FailingShowForm(bool throwOnDispose)
-            {
-                this.throwOnDispose = throwOnDispose;
-            }
-
-            protected override void SetVisibleCore(bool value)
-            {
-                if (value)
-                    throw new InvalidOperationException("simulated form show failure");
-                base.SetVisibleCore(value);
-            }
+            private bool threwOnce;
 
             protected override void Dispose(bool disposing)
             {
-                if (disposing && throwOnDispose && !disposeFailedOnce)
-                {
-                    disposeFailedOnce = true;
-                    throw new InvalidOperationException("simulated secondary dispose failure");
-                }
                 base.Dispose(disposing);
+                if (disposing && !threwOnce)
+                {
+                    threwOnce = true;
+                    throw new InvalidOperationException("simulated child control dispose failure");
+                }
             }
         }
     }
