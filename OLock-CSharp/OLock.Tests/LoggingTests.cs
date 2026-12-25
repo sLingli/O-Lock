@@ -988,7 +988,7 @@ namespace OLock.Tests
                     $"[{RecentStamp(-5)}] ERROR: [App] Render-fallback error"
                 });
 
-                // 初始化探针（Handle / SelectionColor / Clear / AppendText("")）成功，但首次 RenderFilteredLog 写入实际日志行抛 FileNotFoundException：
+                // 初始化探针（Handle / SelectionColor / AppendText(" ") / Rtf / Clear）成功，但首次 RenderFilteredLog 写入实际日志行抛 FileNotFoundException：
                 // 必须在挂载到窗体前立即释放损坏的 RichTextBox、锁定降级并切换为完整渲染的普通 TextBox
                 using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 Assert.Equal(1, rtbCalls);
@@ -1108,6 +1108,309 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ShowLogViewer_WhenOnHandleDestroyedThrowsOnNormalClose_LatchesFallbackAndNotifiesThreadException()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_wm_destroy_close_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Font? capturedFont = null;
+            int rtbCalls = 0;
+            FailingHandleDestroyRichTextBox? createdRtb = null;
+            Exception? hookCapturedEx = null;
+            bool latchedWhenHookInvoked = false;
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.logFontFactory = () =>
+                {
+                    capturedFont = new Font("Consolas", 9f);
+                    return capturedFont;
+                };
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    createdRtb = new FailingHandleDestroyRichTextBox
+                    {
+                        OnHandleDestroyedError = ex =>
+                        {
+                            hookCapturedEx = ex;
+                            latchedWhenHookInvoked = Logging.RichTextBoxUnavailableForTest;
+                        }
+                    };
+                    return createdRtb;
+                };
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] WM_DESTROY close recovery" });
+
+                Exception? capturedCloseException = null;
+                bool latchedWhenThreadExceptionFired = false;
+                ThreadExceptionEventHandler onThreadException = (_, e) =>
+                {
+                    capturedCloseException ??= e.Exception;
+                    latchedWhenThreadExceptionFired = Logging.RichTextBoxUnavailableForTest;
+                };
+                Application.ThreadException += onThreadException;
+                Form viewer;
+                FlowLayoutPanel toolPanel;
+                Control[] toolChildren;
+                try
+                {
+                    viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    Assert.Same(viewer, Logging.ActiveLogViewerForTest);
+                    Assert.False(Logging.RichTextBoxUnavailableForTest);
+                    Assert.NotNull(createdRtb);
+                    Assert.True(createdRtb!.IsHandleCreated);
+                    toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                    toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
+                    Assert.Equal(5, toolChildren.Length);
+
+                    // 真实关闭窗口触发 DestroyWindow -> WM_DESTROY -> LogViewerRichTextBox.OnHandleDestroyed：
+                    // 即使异常被子控件 NativeWindow.Callback 截获而绕过 LogViewerForm.Dispose catch，
+                    // 也必须在 OnHandleDestroyed 内第一时间锁定降级并仍向 ThreadException 上报以触发运行时自重启。
+                    try
+                    {
+                        viewer.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        capturedCloseException ??= ex;
+                        latchedWhenThreadExceptionFired = Logging.RichTextBoxUnavailableForTest;
+                    }
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.Equal(1, createdRtb!.HandleDestroyAttempts);
+                Assert.True(latchedWhenHookInvoked);
+                Assert.True(latchedWhenThreadExceptionFired);
+                var hookFnf = Assert.IsType<FileNotFoundException>(hookCapturedEx);
+                Assert.Equal("System.Text.Encoding.CodePages", hookFnf.FileName);
+                var closeFnf = Assert.IsType<FileNotFoundException>(capturedCloseException);
+                Assert.Equal("System.Text.Encoding.CodePages", closeFnf.FileName);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.True(viewer.IsDisposed);
+                Assert.False(viewer.IsHandleCreated);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.NotNull(capturedFont);
+                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+                Assert.True(toolPanel.IsDisposed);
+                Assert.All(toolChildren, child => Assert.True(child.IsDisposed));
+
+                // 再次打开日志窗口必须跳过 RichTextBox，直走普通 TextBox
+                using Form recovered = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.Equal(1, rtbCalls);
+                var plainBox = recovered.Controls.OfType<TextBox>().Single();
+                Assert.Contains("WM_DESTROY close recovery", plainBox.Text);
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenOnHandleDestroyedThrowsDuringShutdown_LatchesFallbackWithoutLeakingThreadException()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_wm_destroy_shutdown_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            var prevTimer = Program.monitorTimer;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            try
+            {
+                Program.config = AppConfig.CreateDefault();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] WM_DESTROY shutdown test" });
+
+                // 路径 A：Program.IsShuttingDown == true 时直接 Close()，OnHandleDestroyed 捕获并抑制重抛，不泄漏 ThreadException
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Font? fontA = null;
+                FailingHandleDestroyRichTextBox? rtbA = null;
+                Logging.logFontFactory = () =>
+                {
+                    fontA = new Font("Consolas", 9f);
+                    return fontA;
+                };
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbA = new FailingHandleDestroyRichTextBox();
+                    return rtbA;
+                };
+
+                Exception? threadExA = null;
+                ThreadExceptionEventHandler onThreadExA = (_, e) => threadExA ??= e.Exception;
+                Application.ThreadException += onThreadExA;
+                Form viewerA;
+                FlowLayoutPanel toolPanelA;
+                Control[] toolChildrenA;
+                Exception? closeExA;
+                try
+                {
+                    Program.ShutdownForExit();
+                    Assert.True(Program.IsShuttingDown);
+
+                    viewerA = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    toolPanelA = viewerA.Controls.OfType<FlowLayoutPanel>().Single();
+                    toolChildrenA = toolPanelA.Controls.Cast<Control>().ToArray();
+                    closeExA = Record.Exception(() => viewerA.Close());
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadExA;
+                }
+
+                Assert.Null(closeExA);
+                Assert.Null(threadExA);
+                Assert.Equal(1, rtbA!.HandleDestroyAttempts);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.True(viewerA.IsDisposed);
+                Assert.False(viewerA.IsHandleCreated);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.Throws<ArgumentException>(() => _ = fontA!.Height);
+                Assert.True(toolPanelA.IsDisposed);
+                Assert.All(toolChildrenA, child => Assert.True(child.IsDisposed));
+
+                // 路径 B：IsShuttingDown == false 时调用 CloseActiveLogViewerForShutdown()，通过 SuppressHandleDestroyRethrow 抑制重抛
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Font? fontB = null;
+                FailingHandleDestroyRichTextBox? rtbB = null;
+                Logging.logFontFactory = () =>
+                {
+                    fontB = new Font("Consolas", 9f);
+                    return fontB;
+                };
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbB = new FailingHandleDestroyRichTextBox();
+                    return rtbB;
+                };
+
+                Exception? threadExB = null;
+                ThreadExceptionEventHandler onThreadExB = (_, e) => threadExB ??= e.Exception;
+                Application.ThreadException += onThreadExB;
+                Form viewerB;
+                FlowLayoutPanel toolPanelB;
+                Control[] toolChildrenB;
+                Exception? closeExB;
+                try
+                {
+                    viewerB = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    toolPanelB = viewerB.Controls.OfType<FlowLayoutPanel>().Single();
+                    toolChildrenB = toolPanelB.Controls.Cast<Control>().ToArray();
+                    closeExB = Record.Exception(Logging.CloseActiveLogViewerForShutdown);
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadExB;
+                }
+
+                Assert.Null(closeExB);
+                Assert.Null(threadExB);
+                Assert.True(rtbB!.SuppressHandleDestroyRethrow);
+                Assert.Equal(1, rtbB.HandleDestroyAttempts);
+                Assert.True(Logging.RichTextBoxUnavailableForTest);
+                Assert.True(viewerB.IsDisposed);
+                Assert.False(viewerB.IsHandleCreated);
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.Throws<ArgumentException>(() => _ = fontB!.Height);
+                Assert.True(toolPanelB.IsDisposed);
+                Assert.All(toolChildrenB, child => Assert.True(child.IsDisposed));
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Program.monitorTimer = prevTimer;
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_WhenInitRtfProbeThrows_SilentlyDisposesRichTextBoxWithoutLeakingThreadException()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_rtf_probe_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            int rtbCalls = 0;
+            FailingRtfProbeAndHandleDestroyRichTextBox? createdRtb = null;
+            try
+            {
+                Program.ResetShutdownStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbCalls++;
+                    createdRtb = new FailingRtfProbeAndHandleDestroyRichTextBox();
+                    return createdRtb;
+                };
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{RecentStamp(-10)}] INFO: [App] RTF probe fallback info",
+                    $"[{RecentStamp(-5)}] ERROR: [App] RTF probe fallback error"
+                });
+
+                Exception? capturedThreadException = null;
+                ThreadExceptionEventHandler onThreadException = (_, e) => capturedThreadException ??= e.Exception;
+                Application.ThreadException += onThreadException;
+                try
+                {
+                    // 初始化探针先 AppendText(" ") 再读取 Rtf（触发 StreamOut(SF.RTF) -> Encoding.CodePages），
+                    // 随后静默 Dispose() 销毁已创建句柄并再次触发 OnHandleDestroyed 抛 FileNotFoundException：
+                    // 必须安全回退为普通 TextBox 且零 ThreadException 泄漏。
+                    using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                    Assert.Equal(1, rtbCalls);
+                    Assert.NotNull(createdRtb);
+                    Assert.Equal(1, createdRtb!.RtfProbeAttempts);
+                    Assert.True(createdRtb.SawProbeSpace);
+                    Assert.Equal(1, createdRtb.HandleDestroyAttempts);
+                    Assert.True(createdRtb.SuppressHandleDestroyRethrow);
+                    Assert.True(createdRtb.IsDisposed);
+                    Assert.False(createdRtb.IsHandleCreated);
+                    Assert.True(Logging.RichTextBoxUnavailableForTest);
+                    Assert.Empty(viewer.Controls.OfType<RichTextBox>());
+
+                    var plainBox = viewer.Controls.OfType<TextBox>().Single();
+                    Assert.Contains("RTF probe fallback info", plainBox.Text);
+                    Assert.Contains("RTF probe fallback error", plainBox.Text);
+                }
+                finally
+                {
+                    Application.ThreadException -= onThreadException;
+                }
+
+                Assert.Null(capturedThreadException);
+            }
+            finally
+            {
+                Program.ResetShutdownStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
         private sealed class FailingShowForm : Form
         {
             protected override bool ShowWithoutActivation => true;
@@ -1170,7 +1473,7 @@ namespace OLock.Tests
             }
         }
 
-        private sealed class FailingRenderRichTextBox : RichTextBox
+        private sealed class FailingRenderRichTextBox : Logging.LogViewerRichTextBox
         {
             public int RenderWriteAttempts { get; private set; }
 
@@ -1180,13 +1483,38 @@ namespace OLock.Tests
                 get => base.SelectedText;
                 set
                 {
-                    if (!string.IsNullOrEmpty(value))
+                    // 放行初始化探针写入的单个空格，仅在首次 RenderFilteredLog 写入实际日志行时抛异常
+                    if (!string.IsNullOrWhiteSpace(value))
                     {
                         RenderWriteAttempts++;
                         throw new FileNotFoundException("Simulated render missing assembly", "System.Text.Encoding.CodePages");
                     }
                     base.SelectedText = value ?? string.Empty;
                 }
+            }
+        }
+
+        private class FailingHandleDestroyRichTextBox : Logging.LogViewerRichTextBox
+        {
+            public int HandleDestroyAttempts { get; private set; }
+
+            protected override void InvokeBaseOnHandleDestroyed(EventArgs e)
+            {
+                HandleDestroyAttempts++;
+                throw new FileNotFoundException("Simulated WM_DESTROY missing assembly", "System.Text.Encoding.CodePages");
+            }
+        }
+
+        private sealed class FailingRtfProbeAndHandleDestroyRichTextBox : FailingHandleDestroyRichTextBox
+        {
+            public int RtfProbeAttempts { get; private set; }
+            public bool SawProbeSpace { get; private set; }
+
+            internal override string? ReadRtfForProbe()
+            {
+                RtfProbeAttempts++;
+                SawProbeSpace = Text == " ";
+                throw new FileNotFoundException("Simulated RTF probe missing assembly", "System.Text.Encoding.CodePages");
             }
         }
     }

@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 using static OLock.Localization;
@@ -39,7 +40,7 @@ namespace OLock
         // 测试注入钩子：默认直连真实 WinForms 控件与字体构造
         internal static Func<bool, Form> logViewerFormFactory = activate => new LogViewerForm(activate);
         internal static Func<Font> logFontFactory = () => new Font("Consolas", 9f);
-        internal static Func<RichTextBox> richTextBoxFactory = () => new RichTextBox();
+        internal static Func<RichTextBox> richTextBoxFactory = () => new LogViewerRichTextBox();
         internal static Func<TextBox> plainTextBoxFactory = () => new TextBox();
 
         internal static Form? ActiveLogViewerForTest => activeLogViewer;
@@ -51,13 +52,79 @@ namespace OLock
             activeLogViewer = null;
             if (viewer != null && !viewer.IsDisposed)
             {
+                if (viewer is LogViewerForm viewerForm)
+                    viewerForm.SuppressDisposeRethrowForShutdown();
+                SuppressRichTextBoxDestroyRethrow(viewer);
                 try { viewer.Dispose(); } catch { }
             }
             richTextBoxUnavailable = false;
             logViewerFormFactory = activate => new LogViewerForm(activate);
             logFontFactory = () => new Font("Consolas", 9f);
-            richTextBoxFactory = () => new RichTextBox();
+            richTextBoxFactory = () => new LogViewerRichTextBox();
             plainTextBoxFactory = () => new TextBox();
+        }
+
+        // .NET 8 下 RichTextBox 不重写 Dispose(bool)，缺失 System.Text.Encoding.CodePages 时异常真正抛在
+        // DestroyWindow -> WM_DESTROY -> RichTextBox.OnHandleDestroyed (_textRtf = Rtf)。
+        // 在 CatchException 模式下，子控件 NativeWindow.Callback 会直接截获该异常并路由到 Application.ThreadException，
+        // 绕过父窗体 LogViewerForm.Dispose(true) 的 catch 块。此处在 OnHandleDestroyed 内第一时间锁定降级，
+        // 并在静默释放/退出阶段抑制重抛，防止泄漏未处理 UI 异常。
+        internal class LogViewerRichTextBox : RichTextBox
+        {
+            private volatile bool suppressHandleDestroyRethrow;
+
+            internal bool SuppressHandleDestroyRethrow
+            {
+                get => suppressHandleDestroyRethrow;
+                set => suppressHandleDestroyRethrow = value;
+            }
+
+            internal Action<Exception>? OnHandleDestroyedError { get; set; }
+
+            internal virtual string? ReadRtfForProbe() => Rtf;
+
+            protected virtual void InvokeBaseOnHandleDestroyed(EventArgs e)
+                => base.OnHandleDestroyed(e);
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                try
+                {
+                    InvokeBaseOnHandleDestroyed(e);
+                }
+                catch (Exception ex)
+                {
+                    richTextBoxUnavailable = true;
+                    try { OnHandleDestroyedError?.Invoke(ex); } catch { }
+                    LogError("Log", $"RichTextBox handle destroy failed, latching plain TextBox fallback: {Describe(ex)}");
+                    if (!suppressHandleDestroyRethrow && !Program.IsShuttingDown)
+                        throw;
+                }
+            }
+        }
+
+        private static void DisposeRichTextBoxSilently(RichTextBox? rtb)
+        {
+            if (rtb == null)
+                return;
+            if (rtb is LogViewerRichTextBox logRtb)
+                logRtb.SuppressHandleDestroyRethrow = true;
+            try { rtb.Dispose(); } catch { }
+        }
+
+        private static void SuppressRichTextBoxDestroyRethrow(Control root)
+        {
+            if (root is LogViewerRichTextBox selfRtb)
+                selfRtb.SuppressHandleDestroyRethrow = true;
+            if (!root.HasChildren)
+                return;
+            foreach (Control child in root.Controls)
+            {
+                if (child is LogViewerRichTextBox rtb)
+                    rtb.SuppressHandleDestroyRethrow = true;
+                else if (child.HasChildren)
+                    SuppressRichTextBoxDestroyRethrow(child);
+            }
         }
 
         // 供退出流程安全关闭活跃日志窗口，防止 Application.Exit() 释放损坏的 RichTextBox 时抛异常中断退出
@@ -70,6 +137,7 @@ namespace OLock
 
             if (viewer is LogViewerForm viewerForm)
                 viewerForm.SuppressDisposeRethrowForShutdown();
+            SuppressRichTextBoxDestroyRethrow(viewer);
 
             try
             {
@@ -96,9 +164,10 @@ namespace OLock
         private sealed class LogViewerForm : Form
         {
             private readonly bool activateOnShow;
-            private bool suppressDisposeRethrow;
+            private volatile bool suppressDisposeRethrow;
             private Action<Exception>? onChildDisposeError;
             private Action? onDisposeFinally;
+            private Action? onSuppressForShutdown;
 
             protected override bool ShowWithoutActivation => !activateOnShow;
 
@@ -107,12 +176,20 @@ namespace OLock
                 this.activateOnShow = activateOnShow;
             }
 
-            internal void SuppressDisposeRethrowForShutdown() => suppressDisposeRethrow = true;
+            internal void SuppressDisposeRethrowForShutdown()
+            {
+                suppressDisposeRethrow = true;
+                try { onSuppressForShutdown?.Invoke(); } catch { }
+            }
 
-            internal void AttachDisposeHooks(Action<Exception> onChildDisposeError, Action onDisposeFinally)
+            internal void AttachDisposeHooks(
+                Action<Exception> onChildDisposeError,
+                Action onDisposeFinally,
+                Action? onSuppressForShutdown = null)
             {
                 this.onChildDisposeError = onChildDisposeError;
                 this.onDisposeFinally = onDisposeFinally;
+                this.onSuppressForShutdown = onSuppressForShutdown;
             }
 
             protected override void Dispose(bool disposing)
@@ -146,6 +223,7 @@ namespace OLock
                     try { onDisposeFinally?.Invoke(); } catch { }
                     onChildDisposeError = null;
                     onDisposeFinally = null;
+                    onSuppressForShutdown = null;
                 }
             }
         }
@@ -444,11 +522,13 @@ namespace OLock
                         rtb.Font = logFont;
                         rtb.WordWrap = false;
                         rtb.BackColor = Color.White;
-                        // 提前触发句柄创建、字符格式初始化与文本流写入，避免延迟到 ReloadFromDisk/RenderFilteredLog 时被吞错而无法降级为 TextBox
+                        // 提前触发句柄创建、字符格式初始化、文本写入与非 Unicode RTF 流导出（StreamIn + StreamOut(SF.RTF) -> Encoding.CodePages），
+                        // 避免延迟到渲染或关窗 WM_DESTROY 时才发现共享运行时缺失而无法降级为 TextBox
                         _ = rtb.Handle;
                         rtb.SelectionColor = Color.Black;
+                        rtb.AppendText(" ");
+                        _ = rtb is LogViewerRichTextBox logRtb ? logRtb.ReadRtfForProbe() : rtb.Rtf;
                         rtb.Clear();
-                        rtb.AppendText(string.Empty);
                         richLogBox = rtb;
                         createdLogBox = rtb;
                     }
@@ -457,7 +537,7 @@ namespace OLock
                         // RichTextBox.get_CreateParams 在抛 FileVersionInfo 缺失前可能已缓存 s_moduleHandle，
                         // 若后续再次尝试构造会绕过该检查并在关窗时于 Encoding.CodePages 崩溃，因此本进程内永久锁定降级。
                         richTextBoxUnavailable = true;
-                        try { rtb?.Dispose(); } catch { }
+                        DisposeRichTextBoxSilently(rtb);
                         LogError("Log", $"RichTextBox initialization failed, falling back to plain TextBox: {Describe(ex)}");
                     }
                 }
@@ -662,7 +742,7 @@ namespace OLock
                     RichTextBox brokenRtb = richLogBox;
                     richLogBox = null;
                     unownedLogBox = null;
-                    try { brokenRtb.Dispose(); } catch { }
+                    DisposeRichTextBoxSilently(brokenRtb);
 
                     viewerBox = CreatePlainTextBox();
                     unownedLogBox = viewerBox;
@@ -694,7 +774,12 @@ namespace OLock
                                 richTextBoxUnavailable = true;
                             LogError("Log", $"Log viewer dispose failed, latching plain TextBox fallback: {Describe(ex)}");
                         },
-                        CleanupViewerOwnership);
+                        CleanupViewerOwnership,
+                        () =>
+                        {
+                            if (Volatile.Read(ref richLogBox) is LogViewerRichTextBox logRtb)
+                                logRtb.SuppressHandleDestroyRethrow = true;
+                        });
                 }
 
                 ownedForm.FormClosed += (_, _) =>
@@ -717,10 +802,19 @@ namespace OLock
             catch
             {
                 if (richLogBox != null)
+                {
                     richTextBoxUnavailable = true;
+                    if (richLogBox is LogViewerRichTextBox logRtb)
+                        logRtb.SuppressHandleDestroyRethrow = true;
+                }
                 if (form != null && ReferenceEquals(activeLogViewer, form))
                     activeLogViewer = null;
-                try { unownedLogBox?.Dispose(); } catch { }
+                if (form is LogViewerForm failedViewerForm)
+                    failedViewerForm.SuppressDisposeRethrowForShutdown();
+                if (unownedLogBox is RichTextBox unownedRtb)
+                    DisposeRichTextBoxSilently(unownedRtb);
+                else
+                    try { unownedLogBox?.Dispose(); } catch { }
                 try { form?.Dispose(); } catch { }
                 if (createdToolPanel != null && !createdToolPanel.IsDisposed)
                 {
