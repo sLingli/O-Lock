@@ -517,7 +517,7 @@ namespace OLock.Tests
             var prevProbeMs = Program.updatedProcessStabilityProbeMs;
             var prevExitAction = Program.exitForUpdateAction;
             var prevSyncCtx = SynchronizationContext.Current;
-            var deferredCtx = new DeferredSyncContext();
+            var deferredCtx = new SharedDeferredSyncContext();
             int starterCalls = 0;
             int exitCalls = 0;
             bool menuAliveAfterHandler = false;
@@ -597,7 +597,7 @@ namespace OLock.Tests
             var prevProbeMs = Program.updatedProcessStabilityProbeMs;
             var prevExitAction = Program.exitForUpdateAction;
             var prevSyncCtx = SynchronizationContext.Current;
-            var deferredCtx = new DeferredSyncContext();
+            var deferredCtx = new SharedDeferredSyncContext();
             int starterCalls = 0;
             int exitCalls = 0;
 
@@ -663,7 +663,7 @@ namespace OLock.Tests
             var prevProbeMs = Program.updatedProcessStabilityProbeMs;
             var prevExitAction = Program.exitForUpdateAction;
             var prevSyncCtx = SynchronizationContext.Current;
-            var deferredCtx = new DeferredSyncContext();
+            var deferredCtx = new SharedDeferredSyncContext();
             int starterCalls = 0;
             int exitCalls = 0;
             string? capturedArgs = null;
@@ -985,7 +985,7 @@ namespace OLock.Tests
                 Assert.False(Program.IsShuttingDown);
 
                 // 有 UI 上下文时：投递到 UI 上下文队列延迟执行 --runtime-restart，不在后台线程直接触发
-                var deferredCtx = new DeferredSyncContext();
+                var deferredCtx = new SharedDeferredSyncContext();
                 Program.SetMainUiContextForTest(deferredCtx);
                 var resultWithUi = await UpdateService.CheckForUpdateAsync();
                 Assert.Equal(UpdateCheckStatus.Failed, resultWithUi.Status);
@@ -1106,7 +1106,7 @@ namespace OLock.Tests
 
                 // 即使推进时钟数小时，ScheduleRuntimeRefreshRestart 也不得向 UI 投递，TryRestartForRuntimeRefresh 也必须拒绝
                 fakeNow += (long)TimeSpan.FromHours(12).TotalMilliseconds;
-                var deferredCtx = new DeferredSyncContext();
+                var deferredCtx = new SharedDeferredSyncContext();
                 Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
                 int probesBeforeSchedule = probeCalls;
                 Program.ScheduleRuntimeRefreshRestart("S3 Resume after H4 trip");
@@ -1148,7 +1148,7 @@ namespace OLock.Tests
                 File.WriteAllText(fakeExe, "placeholder");
                 Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
-                var deferredCtx = new DeferredSyncContext();
+                var deferredCtx = new SharedDeferredSyncContext();
                 Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
                 Program.runtimeRestartClockMs = () => fakeNow;
                 Program.sharedRuntimeHealthProbe = () => { probeCalls++; return false; };
@@ -1282,7 +1282,7 @@ namespace OLock.Tests
                 File.WriteAllText(fakeExe, "placeholder");
                 Program.ResetLifecycleStateForTest();
                 UpdateService.ResetRecoveryStateForTest();
-                var deferredCtx = new DeferredSyncContext();
+                var deferredCtx = new SharedDeferredSyncContext();
                 Program.BindCurrentThreadAsMainUiForTest(deferredCtx);
                 Program.sharedRuntimeHealthProbe = () => false;
                 Program.currentExecutablePathProvider = () => fakeExe;
@@ -1575,7 +1575,7 @@ namespace OLock.Tests
                     Content = new StringContent("{\"tag_name\":\"v1.6.0\"}")
                 });
 
-                var deferredCtx = new DeferredSyncContext();
+                var deferredCtx = new SharedDeferredSyncContext();
                 Program.SetMainUiContextForTest(deferredCtx);
                 var result = await UpdateService.CheckForUpdateAsync();
                 Assert.Equal(UpdateCheckStatus.Failed, result.Status);
@@ -1616,7 +1616,7 @@ namespace OLock.Tests
             var prevProbeMs = Program.updatedProcessStabilityProbeMs;
             var prevExitAction = Program.exitForUpdateAction;
             var prevSyncCtx = SynchronizationContext.Current;
-            var deferredCtx = new DeferredSyncContext();
+            var deferredCtx = new SharedDeferredSyncContext();
             int starterCalls = 0;
 
             try
@@ -1715,7 +1715,7 @@ namespace OLock.Tests
             var prevExitAction = Program.exitForUpdateAction;
             var prevSyncCtx = SynchronizationContext.Current;
             string prevLang = Localization.currentLang;
-            var deferredCtx = new DeferredSyncContext();
+            var deferredCtx = new SharedDeferredSyncContext();
             int starterCalls = 0;
             int exitCalls = 0;
 
@@ -1780,24 +1780,6 @@ namespace OLock.Tests
                 Logging.SwapLogFilePath(prevLogPath);
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
                 try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
-            }
-        }
-
-        private sealed class DeferredSyncContext : SynchronizationContext
-        {
-            private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();
-            public int PendingCount => queue.Count;
-
-            public override void Post(SendOrPostCallback d, object? state)
-                => queue.Enqueue((d, state));
-
-            public void FlushAll()
-            {
-                while (queue.Count > 0)
-                {
-                    var item = queue.Dequeue();
-                    item.Callback(item.State);
-                }
             }
         }
 

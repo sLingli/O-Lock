@@ -302,7 +302,7 @@ namespace OLock.Tests
             var prevFacts = Program.monitorFactsProvider;
             var prevLock = Program.screenLockedProvider;
             var prevSyncCtx = SynchronizationContext.Current;
-            var queuedCtx = new DeferredSyncContext();
+            var queuedCtx = new SharedDeferredSyncContext();
             var pendingCheck = new TaskCompletionSource<(bool, bool?)>(TaskCreationOptions.RunContinuationsAsynchronously);
             int providerCalls = 0;
             Task? tick1 = null;
@@ -490,7 +490,7 @@ namespace OLock.Tests
             var prevConfig = Program.config;
             var prevMonitor = Program.monitor;
             var prevSyncCtx = SynchronizationContext.Current;
-            var queuedCtx = new DeferredSyncContext();
+            var queuedCtx = new SharedDeferredSyncContext();
             try
             {
                 SynchronizationContext.SetSynchronizationContext(queuedCtx);
@@ -544,7 +544,7 @@ namespace OLock.Tests
             var prevExit = TrayUI.exitApplicationAction;
             var prevSyncCtx = SynchronizationContext.Current;
             string prevLang = Localization.currentLang;
-            var queuedCtx = new DeferredSyncContext();
+            var queuedCtx = new SharedDeferredSyncContext();
             int exitCalls = 0;
             try
             {
@@ -618,7 +618,7 @@ namespace OLock.Tests
             var prevExit = TrayUI.exitApplicationAction;
             var prevSyncCtx = SynchronizationContext.Current;
             string prevLang = Localization.currentLang;
-            var queuedCtx = new DeferredSyncContext();
+            var queuedCtx = new SharedDeferredSyncContext();
             int exitCalls = 0;
 
             try
@@ -749,24 +749,6 @@ namespace OLock.Tests
                 Program.monitor = prevMonitor;
                 Program.config = prevConfig;
                 Localization.currentLang = prevLang;
-            }
-        }
-
-        private sealed class DeferredSyncContext : SynchronizationContext
-        {
-            private readonly Queue<(SendOrPostCallback Callback, object? State)> queue = new();
-            public int PendingCount => queue.Count;
-
-            public override void Post(SendOrPostCallback d, object? state)
-                => queue.Enqueue((d, state));
-
-            public void FlushAll()
-            {
-                while (queue.Count > 0)
-                {
-                    var item = queue.Dequeue();
-                    item.Callback(item.State);
-                }
             }
         }
 
