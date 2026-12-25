@@ -846,6 +846,9 @@ namespace OLock
                 void CleanupViewerOwnership()
                 {
                     Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm);
+                    // 即使异常 Dispose 导致 ownedForm.Events 暂时保留事件委托引用，也立即清空日志行与过滤文本缓存以便 GC 回收
+                    cachedLines = Array.Empty<string>();
+                    currentFilteredText = string.Empty;
                     // 若 Controls[0] (RichTextBox) 在 base.Dispose(true) 中抛异常，WinForms 会中断子控件遍历导致 toolPanel 泄漏，此处兜底释放；
                     // 仅在拥有句柄的 UI 线程上释放 UI 控件，避免跨线程 HWND 错误。
                     if (!toolPanel.IsDisposed)
