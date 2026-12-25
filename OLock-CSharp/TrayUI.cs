@@ -123,28 +123,34 @@ namespace OLock
                 }
 
                 LogInfo("App", "User quit");
+
+                void ExecuteUserQuit(bool isDeferred)
+                {
+                    // 原子申请退出：与后台进入不可逆更新替换阶段严格互斥，杜绝 TOCTOU 竞态
+                    if (!TryBeginUserShutdown(out bool blockedByUpdateApply))
+                    {
+                        if (blockedByUpdateApply)
+                        {
+                            LogInfo("App", isDeferred
+                                ? "Deferred quit ignored while update replacement is in progress"
+                                : "Quit ignored while update replacement is in progress");
+                            UpdateForm.BringActiveWindowToFront();
+                        }
+                        return;
+                    }
+                    ShutdownForExit();
+                    exitApplicationAction();
+                }
+
                 // 延迟到当前菜单 Click 事件栈退出后再销毁托盘菜单与进程资源，避免在回调栈内同步 Dispose 自身
                 var ctx = SynchronizationContext.Current;
                 if (ctx != null)
                 {
-                    ctx.Post(_ =>
-                    {
-                        if (IsShuttingDown)
-                            return;
-                        if (UpdateForm.IsApplyingUpdate)
-                        {
-                            LogInfo("App", "Deferred quit ignored while update replacement is in progress");
-                            UpdateForm.BringActiveWindowToFront();
-                            return;
-                        }
-                        ShutdownForExit();
-                        exitApplicationAction();
-                    }, null);
+                    ctx.Post(_ => ExecuteUserQuit(isDeferred: true), null);
                 }
                 else
                 {
-                    ShutdownForExit();
-                    exitApplicationAction();
+                    ExecuteUserQuit(isDeferred: false);
                 }
             };
 

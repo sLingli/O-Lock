@@ -56,6 +56,7 @@ namespace OLock
         private static readonly object lifecycleGate = new object();
         private static ProcessLifecycleState lifecycleState = ProcessLifecycleState.Idle;
         private static int activeUpdateCount;
+        private static int activeApplyCount;
 
         // 断开测试进行中标志；DrillReported 在模拟执行器被调用时触发（UI 线程），供测试窗口展示报告
         private static volatile bool drillActive;
@@ -71,7 +72,12 @@ namespace OLock
 
         internal static bool IsUpdateActive
         {
-            get { lock (lifecycleGate) return activeUpdateCount > 0 || lifecycleState == ProcessLifecycleState.Updating; }
+            get { lock (lifecycleGate) return activeUpdateCount > 0 || activeApplyCount > 0 || lifecycleState == ProcessLifecycleState.Updating; }
+        }
+
+        internal static bool IsApplyingUpdate
+        {
+            get { lock (lifecycleGate) return activeApplyCount > 0; }
         }
 
         internal static bool IsRuntimeRestartPermanentlyTrippedForTest
@@ -101,8 +107,82 @@ namespace OLock
             {
                 if (activeUpdateCount > 0)
                     activeUpdateCount--;
-                if (activeUpdateCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
+                if (activeUpdateCount == 0 && activeApplyCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
                     lifecycleState = ProcessLifecycleState.Idle;
+            }
+        }
+
+        // 原子进入不可逆更新替换阶段：受 lifecycleGate 保护，与关停及运行时自重启严格互斥
+        internal static bool TryEnterUpdateApplyPhase()
+        {
+            lock (lifecycleGate)
+            {
+                if (isShuttingDown
+                    || lifecycleState == ProcessLifecycleState.RuntimeRestarting
+                    || lifecycleState == ProcessLifecycleState.ShuttingDown)
+                {
+                    return false;
+                }
+                lifecycleState = ProcessLifecycleState.Updating;
+                activeUpdateCount++;
+                activeApplyCount++;
+                return true;
+            }
+        }
+
+        internal static void ExitUpdateApplyPhase()
+        {
+            lock (lifecycleGate)
+            {
+                if (activeApplyCount > 0)
+                    activeApplyCount--;
+                if (activeUpdateCount > 0)
+                    activeUpdateCount--;
+                if (activeUpdateCount == 0 && activeApplyCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
+                    lifecycleState = ProcessLifecycleState.Idle;
+            }
+        }
+
+        // 兼容外部/测试直接切换应用阶段标记，统一归口 lifecycleGate 并带下溢保护
+        internal static void NotifyUpdateApplyStateChanged(bool applying)
+        {
+            lock (lifecycleGate)
+            {
+                if (applying)
+                {
+                    activeApplyCount++;
+                }
+                else
+                {
+                    if (activeApplyCount > 0)
+                        activeApplyCount--;
+                    if (activeUpdateCount == 0 && activeApplyCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
+                        lifecycleState = ProcessLifecycleState.Idle;
+                }
+            }
+        }
+
+        // 原子申请用户主动退出：若已处于关停或存在不可逆更新替换，拒绝退出；否则原子置为 ShuttingDown
+        internal static bool TryBeginUserShutdown() => TryBeginUserShutdown(out _);
+
+        internal static bool TryBeginUserShutdown(out bool blockedByUpdateApply)
+        {
+            lock (lifecycleGate)
+            {
+                if (isShuttingDown || lifecycleState == ProcessLifecycleState.ShuttingDown)
+                {
+                    blockedByUpdateApply = false;
+                    return false;
+                }
+                if (activeApplyCount > 0)
+                {
+                    blockedByUpdateApply = true;
+                    return false;
+                }
+                blockedByUpdateApply = false;
+                isShuttingDown = true;
+                lifecycleState = ProcessLifecycleState.ShuttingDown;
+                return true;
             }
         }
 
@@ -112,7 +192,9 @@ namespace OLock
             {
                 isShuttingDown = false;
                 if (lifecycleState == ProcessLifecycleState.ShuttingDown)
-                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+                    lifecycleState = (activeUpdateCount > 0 || activeApplyCount > 0)
+                        ? ProcessLifecycleState.Updating
+                        : ProcessLifecycleState.Idle;
             }
         }
 
@@ -122,6 +204,7 @@ namespace OLock
             {
                 lifecycleState = ProcessLifecycleState.Idle;
                 activeUpdateCount = 0;
+                activeApplyCount = 0;
                 isShuttingDown = false;
                 runtimeRestartPermanentlyTripped = false;
                 runtimeRestartAttemptCount = 0;
@@ -231,7 +314,9 @@ namespace OLock
                 runtimeRestartAttemptCount = 0;
                 lastRuntimeRestartAttemptTickMs = null;
                 if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
-                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+                    lifecycleState = (activeUpdateCount > 0 || activeApplyCount > 0)
+                        ? ProcessLifecycleState.Updating
+                        : ProcessLifecycleState.Idle;
             }
             runtimeRestartClockMs = () => Environment.TickCount64;
         }
@@ -524,7 +609,7 @@ namespace OLock
 
         private static bool CanScheduleRuntimeRestart()
         {
-            if (isShuttingDown || drillActive || UpdateForm.IsApplyingUpdate || UpdateService.PendingManualRecovery)
+            if (isShuttingDown || drillActive || IsApplyingUpdate || UpdateService.PendingManualRecovery)
                 return false;
 
             long nowMs = runtimeRestartClockMs();
@@ -533,7 +618,7 @@ namespace OLock
                 if (isShuttingDown
                     || lifecycleState != ProcessLifecycleState.Idle
                     || activeUpdateCount > 0
-                    || UpdateForm.IsApplyingUpdate)
+                    || activeApplyCount > 0)
                 {
                     return false;
                 }
@@ -942,7 +1027,9 @@ namespace OLock
                 runtimeRestartAttemptCount++;
                 lastRuntimeRestartAttemptTickMs = nowMs;
                 if (lifecycleState == ProcessLifecycleState.RuntimeRestarting)
-                    lifecycleState = activeUpdateCount > 0 ? ProcessLifecycleState.Updating : ProcessLifecycleState.Idle;
+                    lifecycleState = (activeUpdateCount > 0 || activeApplyCount > 0)
+                        ? ProcessLifecycleState.Updating
+                        : ProcessLifecycleState.Idle;
             }
         }
 
