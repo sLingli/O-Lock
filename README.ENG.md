@@ -22,15 +22,42 @@ When using **OPPO Connect (PC Connect)**, the native Windows "Dynamic Lock" ofte
 
 ### 📥 Installation & Usage
 
-1.  **Download**: Get the latest `O-Lock.exe` from the [Releases](https://github.com/sLingli/O-Lock/releases) page on the right side.
-2.  **Run**: Double-click the file (Portable, no installation needed).
-3.  **Tray Icon**: A small dot will appear in the system tray indicating the status:
-    - ⚪ **Gray**: Waiting for OPPO Connect to start.
-    - 🟡 **Yellow**: App started. Waiting for phone connection...
-    - 🟢 **Green**: Phone Online & Guarding.
-4.  **Start on Boot**: Right-click the tray icon -> Check **"Start on Boot"**.
-5.  **Settings**: Right-click the tray icon -> **Settings** to change the process name, offline tolerance, warmup, and more.
-    All settings live in the registry under `HKCU\Software\OLock`. Since **v1.3.2** the `olock.config.json` next to the executable is no longer read. When upgrading from v1.4.x, clear **Allowed IP prefixes** in Settings if you want automatic matching across all private/LAN (`172.16.x`, etc.) and IPv6 networks.
+⚠️ Windows 10/11 (x64) only.
+
+#### Option 1: Install via WinGet (Recommended)
+
+Open a terminal (PowerShell / Command Prompt) and run:
+
+```powershell
+winget install sLingli.O-Lock
+```
+
+Once installed, launch it anytime by running `olock` in the terminal (bundles the self-contained Full build, requiring no separate .NET installation).
+
+- **Upgrade**: `winget upgrade sLingli.O-Lock`
+- **Uninstall**: `winget uninstall sLingli.O-Lock`
+
+#### Option 2: Manual Download (Portable)
+
+1. Download the latest archive from the [Releases](https://github.com/sLingli/O-Lock/releases) page and extract it:
+
+| File | Description |
+|------|-------------|
+| `O-Lock-Lite.zip` | Compact size; requires [.NET 8 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) |
+| `O-Lock-Full.zip` | Self-contained, ready to run with no dependencies |
+
+2. Double-click `OLock.exe` to run (portable, no installation needed).
+
+#### Basic Usage
+
+1. **Tray Icon**: A small dot will appear in the system tray indicating the status:
+   - ⚪ **Gray**: Waiting for OPPO Connect to start.
+   - 🟡 **Yellow**: App started. Waiting for phone connection...
+   - 🟢 **Green**: Phone Online & Guarding.
+   - 🔴 **Red**: Phone not detected (offline countdown).
+2. **Start on Boot**: Right-click the tray icon -> Check **"Start on Boot"**.
+3. **Settings**: Right-click the tray icon -> **Settings** to change the process name, offline tolerance, warmup, and more.
+   All settings live in the registry under `HKCU\Software\OLock`. Since **v1.3.2** the `olock.config.json` next to the executable is no longer read. When upgrading from v1.4.x, clear **Allowed IP prefixes** in Settings if you want automatic matching across all private/LAN (`172.16.x`, etc.) and IPv6 networks.
 
 ### 🧪 Connection Test (new in v1.4.0)
 

@@ -9,6 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows-blue" alt="Platform">
   <img src="https://img.shields.io/badge/Device-OPPO%20%2F%20OnePlus-green" alt="Device">
+  <img src="https://img.shields.io/badge/WinGet-sLingli.O--Lock-0078D4" alt="WinGet">
 </p>
 
 </div>
@@ -63,25 +64,42 @@ O-Lock 采用智能状态机机制，确保在各种场景下都能准确判断�
 
 ### 📥 安装与使用
 
-1.  **下载**：在右侧 [Releases](https://github.com/sLingli/O-Lock/releases) 页面下载最新的 `O-Lock.exe`。
-2.  **运行**：双击程序，无需安装。
-3.  **托盘图标**：右下角会出现一个小圆点，颜色代表当前状态。
-    - ⚪ 灰：等待 OPPO 互联启动
-    - 🟡 黄：正在连接手机...
-    - 🟢 绿：手机在线，放心使用
-4.  **开机自启**：在托盘图标上 **右键** -> 勾选 **“开机自启”**。
-5.  **设置**：在托盘图标上 **右键** -> **设置**，可修改进程名、离线容忍秒数、缓冲期等。
-    全部配置保存在注册表 `HKCU\Software\OLock`。自 **v1.3.2** 起不再读取程序目录下的 `olock.config.json`。若从 v1.4.x 升级后需要使用热点（`172.16.x`）或 IPv6，可在设置中清空「允许 IP 前缀」以启用全私网与 IPv6 自动匹配。
-6.  **v1.1 C# 重构版**
+⚠️ 仅支持 Windows 10/11（x64）（自 v1.1 起基于 C# 重构，大幅降低资源占用）
 
-重构为 C#，大幅降低资源占用。
+#### 方式一：通过 WinGet 一键安装（推荐）
 
-⚠️ 仅支持 Windows 10/11（x64）
+打开终端（PowerShell / CMD），运行：
+
+```powershell
+winget install sLingli.O-Lock
+```
+
+安装完成后，在终端输入 `olock` 即可启动（分发包为 Full 版，开箱即用，无需额外安装 .NET 运行时，也能避免浏览器下载拦截）。
+
+- **升级**：`winget upgrade sLingli.O-Lock`
+- **卸载**：`winget uninstall sLingli.O-Lock`
+
+#### 方式二：手动下载（便携版）
+
+1. 在右侧 [Releases](https://github.com/sLingli/O-Lock/releases) 页面下载最新压缩包并解压：
 
 | 文件 | 说明 |
 |------|------|
-| Lite.zip | 需安装 [.NET 8 运行时](https://dotnet.microsoft.com/download/dotnet/8.0) |
-| Full.zip | 开箱即用，无需任何依赖 |
+| `O-Lock-Lite.zip` | 体积小巧，需安装 [.NET 8 运行时](https://dotnet.microsoft.com/download/dotnet/8.0) |
+| `O-Lock-Full.zip` | 开箱即用，无需任何依赖 |
+
+2. 双击 `OLock.exe` 运行，无需安装。
+
+#### 基本用法
+
+1. **托盘图标**：运行后右下角会出现一个小圆点，颜色代表当前状态：
+   - ⚪ 灰：等待 OPPO 互联启动
+   - 🟡 黄：正在连接手机...
+   - 🟢 绿：手机在线，放心使用
+   - 🔴 红：未检测到手机（离线倒数中）
+2. **开机自启**：在托盘图标上 **右键** -> 勾选 **“开机自启”**。
+3. **设置**：在托盘图标上 **右键** -> **设置**，可修改进程名、离线容忍秒数、缓冲期等。
+   全部配置保存在注册表 `HKCU\Software\OLock`。自 **v1.3.2** 起不再读取程序目录下的 `olock.config.json`。若从 v1.4.x 升级后需要使用热点（`172.16.x`）或 IPv6，可在设置中清空「允许 IP 前缀」以启用全私网与 IPv6 自动匹配。
 
 ---
 
