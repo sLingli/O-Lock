@@ -454,6 +454,9 @@ namespace OLock
         internal bool RecheckOrCancelButtonEnabledForTest => recheckOrCancelButton.Enabled;
         internal bool CloseButtonEnabledForTest => closeButton.Enabled;
         internal bool OpenPageButtonEnabledForTest => openPageButton.Enabled;
+        internal bool IsDownloadingForTest => isDownloading;
+        internal bool IsCheckingUpdateForTest => isCheckingUpdate;
+        internal Label StatusLabelForTest => statusLabel;
         internal string StatusLabelTextForTest => statusLabel.Text;
         internal Color StatusLabelForeColorForTest => statusLabel.ForeColor;
         internal Size StatusLabelSizeForTest => statusLabel.Size;

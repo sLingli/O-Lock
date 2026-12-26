@@ -113,6 +113,7 @@ namespace OLock
         }
 
         // 原子进入不可逆更新替换阶段：受 lifecycleGate 保护，与关停及运行时自重启严格互斥
+        // 与 activeUpdateCount 彻底解耦，仅维护 activeApplyCount，避免重复/误调 ExitUpdateApplyPhase 窃取下载活动计数
         internal static bool TryEnterUpdateApplyPhase()
         {
             lock (lifecycleGate)
@@ -124,7 +125,6 @@ namespace OLock
                     return false;
                 }
                 lifecycleState = ProcessLifecycleState.Updating;
-                activeUpdateCount++;
                 activeApplyCount++;
                 return true;
             }
@@ -136,8 +136,6 @@ namespace OLock
             {
                 if (activeApplyCount > 0)
                     activeApplyCount--;
-                if (activeUpdateCount > 0)
-                    activeUpdateCount--;
                 if (activeUpdateCount == 0 && activeApplyCount == 0 && lifecycleState == ProcessLifecycleState.Updating)
                     lifecycleState = ProcessLifecycleState.Idle;
             }
@@ -336,6 +334,22 @@ namespace OLock
         {
             int uiThreadId = Volatile.Read(ref mainUiThreadId);
             return uiThreadId != -1 && Environment.CurrentManagedThreadId == uiThreadId;
+        }
+
+        internal static bool TryPostToMainUiContext(Action callback)
+        {
+            var uiCtx = mainUiContext;
+            if (uiCtx == null)
+                return false;
+            try
+            {
+                uiCtx.Post(_ => callback(), null);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         internal static void ResetTickStateForTest()
@@ -863,7 +877,7 @@ namespace OLock
             CancelStartupUpdateCheck();
             if (DrillActive)
                 EndDrill(waitReconnect: false);
-            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
             var timer = monitorTimer;
             monitorTimer = null!;
             if (timer != null)
@@ -906,11 +920,24 @@ namespace OLock
         internal static Func<ProcessStartInfo, Process?> processStarter = Process.Start;
         // 400ms 稳定探测窗：覆盖 Full 自包含单文件解包、CLR 初始化与安全软件冷扫导致的早退，同时远低于新进程 10s 等锁上限
         internal static int updatedProcessStabilityProbeMs = 400;
-        internal static Action exitForUpdateAction = () =>
+        internal static Action scheduleForcedExitWatchdogAction = () => ScheduleForcedExitWatchdog();
+        internal static Action exitForUpdateAction = () => RunExitWithWatchdog(Application.Exit, () => scheduleForcedExitWatchdogAction());
+
+        internal static void RunExitWithWatchdog(Action exitAction, Action scheduleWatchdog)
         {
-            Application.Exit();
-            ScheduleForcedExitWatchdog();
-        };
+            try
+            {
+                exitAction();
+            }
+            catch (Exception ex)
+            {
+                LogError("App", $"Application.Exit threw during update/runtime teardown, relying on forced exit watchdog: {Describe(ex)}");
+            }
+            finally
+            {
+                try { scheduleWatchdog(); } catch { }
+            }
+        }
 
         private static Process LaunchAndProbeReplacementProcess(string exePath, string arguments, string processLabel)
         {
@@ -964,9 +991,19 @@ namespace OLock
             using (LaunchAndProbeReplacementProcess(exePath, UpdatedRestartArg, "Updated executable"))
             {
             }
-            ShutdownForExit();
-            ReleaseSingleInstanceMutex();
-            exitForUpdateAction();
+            // 新版已通过 400ms 存活探测并稳定运行；此后进入不可逆退场阶段，
+            // 隔离旧进程关窗/退场异常，避免抛回 UpdateService 误触发 TryRollbackExecutable 去挪移正在运行的新版
+            try
+            {
+                ShutdownForExit();
+                ReleaseSingleInstanceMutex();
+                exitForUpdateAction();
+            }
+            catch (Exception exitEx)
+            {
+                LogError("Update", $"Updated executable is running, but old process teardown failed: {Describe(exitEx)}");
+                try { scheduleForcedExitWatchdogAction(); } catch { }
+            }
         }
 
         internal static bool TryRestartForRuntimeRefresh(string reason)
@@ -1045,9 +1082,17 @@ namespace OLock
                     return false;
                 }
 
-                ShutdownForExit();
-                ReleaseSingleInstanceMutex();
-                exitForUpdateAction();
+                try
+                {
+                    ShutdownForExit();
+                    ReleaseSingleInstanceMutex();
+                    exitForUpdateAction();
+                }
+                catch (Exception exitEx)
+                {
+                    LogError("App", $"Runtime-refreshed executable is running, but old process teardown failed ({reason}): {Describe(exitEx)}");
+                    try { scheduleForcedExitWatchdogAction(); } catch { }
+                }
                 return true;
             }
             catch (Exception ex)

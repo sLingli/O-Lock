@@ -70,6 +70,13 @@ namespace OLock
                 {
                     base.Dispose(true);
                 }
+                catch (Exception ex)
+                {
+                    LogError("Settings", $"Settings dialog dispose failed: {Describe(ex)}");
+                    // 退出阶段抑制重抛，避免打断 Application.Exit() 留下无托盘僵尸进程
+                    if (!Program.IsShuttingDown)
+                        throw;
+                }
                 finally
                 {
                     Action? callback = onDisposeFinally;

@@ -740,17 +740,15 @@ namespace OLock
 
                     // 进入不可逆替换阶段前最后一次原子检查取消/关窗闸门与进程生命周期状态
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (tryEnterApplyPhase != null)
-                    {
-                        if (!tryEnterApplyPhase())
-                            throw new OperationCanceledException(cancellationToken);
-                    }
-                    else
-                    {
-                        if (!TryEnterUpdateApplyPhase())
-                            throw new OperationCanceledException(cancellationToken);
-                        Volatile.Write(ref acquiredLocalApplyPhase, 1);
-                    }
+                    if (tryEnterApplyPhase != null && !tryEnterApplyPhase())
+                        throw new OperationCanceledException(cancellationToken);
+
+                    // 无论外部是否传入 tryEnterApplyPhase，都由替换操作本身成对持有一次 activeApplyCount，
+                    // 防止窗体在非 UserClosing 路径被提前 Dispose 后引用计数归零导致并发 TryBeginUserShutdown 放行退出
+                    if (!TryEnterUpdateApplyPhase())
+                        throw new OperationCanceledException(cancellationToken);
+                    Volatile.Write(ref acquiredLocalApplyPhase, 1);
+
                     if (LifecycleState != ProcessLifecycleState.Updating || IsShuttingDown)
                         throw new OperationCanceledException(cancellationToken);
 
