@@ -1,10 +1,17 @@
-# 推送 v* 标签时自动构建并发布 Release
-# 用法: git tag v1.3.0 && git push origin v1.3.0
+# 推送 v* 标签时自动构建、发布 GitHub Release 并同步推送到 WinGet
+# 用法: git tag v1.5.2 && git push origin v1.5.2
+# 也可在 GitHub Actions 页面手动触发 workflow_dispatch，仅将已有 Release 补推到 WinGet
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '已有 Release 的标签名（例如 v1.5.1），仅触发 WinGet 同步'
+        required: true
+        type: string
 
 permissions:
   contents: write   # 创建 Release 与上传附件需要写权限
@@ -15,6 +22,7 @@ defaults:
 
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -62,3 +70,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --title "O-Lock $GITHUB_REF_NAME" --notes "$CHANGELOG" dist/O-Lock-Full.zip dist/O-Lock-Lite.zip
+
+  publish-winget:
+    needs: release
+    # 正式版本（不含 '-' 预发布后缀）才自动提交 WinGet；支持手动 workflow_dispatch 单独补推
+    if: >-
+      always() &&
+      (needs.release.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped')) &&
+      !contains(inputs.release_tag || github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check WINGET_TOKEN secret
+        id: check_token
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            echo "::notice::未配置仓库 Secret WINGET_TOKEN，已跳过自动推送到 WinGet。请在 Settings -> Secrets and variables -> Actions 中添加 Classic PAT（勾选 public_repo 与 workflow 权限）。"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to WinGet
+        if: steps.check_token.outputs.configured == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: sLingli.O-Lock
+          installers-regex: '^O-Lock-Full\.zip$'
+          release-tag: ${{ inputs.release_tag || github.ref_name }}
+          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ inputs.release_tag || github.ref_name }}
+          token: ${{ secrets.WINGET_TOKEN }}
