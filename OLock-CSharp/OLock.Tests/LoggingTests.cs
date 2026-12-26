@@ -1519,17 +1519,20 @@ namespace OLock.Tests
                         toolChildren = toolPanel.Controls.Cast<Control>().ToArray();
                         viewer.Disposed += (_, _) =>
                         {
-                            viewerClosed.Set();
+                            try { viewerClosed.Set(); } catch (ObjectDisposedException) { }
                             appCtx.ExitThread();
                         };
                         // 待 Application.Run 真正进入消息循环后再放行非 UI 线程，消除极低概率的启动竞态
-                        viewer.BeginInvoke((Action)(() => viewerReady.Set()));
+                        viewer.BeginInvoke((Action)(() =>
+                        {
+                            try { viewerReady.Set(); } catch (ObjectDisposedException) { }
+                        }));
                         Application.Run(appCtx);
                     }
                     catch (Exception ex)
                     {
                         uiSetupException = ex;
-                        viewerReady.Set();
+                        try { viewerReady.Set(); } catch (ObjectDisposedException) { }
                     }
                     finally
                     {
@@ -1541,41 +1544,56 @@ namespace OLock.Tests
                 uiThread.IsBackground = true;
                 uiThread.Start();
 
-                Assert.True(viewerReady.Wait(TimeSpan.FromSeconds(5)), "UI thread failed to open log viewer in time");
-                Assert.Null(uiSetupException);
-                Assert.NotNull(viewer);
-                Assert.True(viewer!.IsHandleCreated);
-                Assert.True(viewer.InvokeRequired);
-
-                // 从非 UI 线程调用 CloseActiveLogViewerForShutdown：必须通过 BeginInvoke 封送到 UI 线程关闭，不抛跨线程异常
-                Exception? shutdownCallEx = Record.Exception(Logging.CloseActiveLogViewerForShutdown);
-                Assert.Null(shutdownCallEx);
-                Assert.Null(Logging.ActiveLogViewerForTest);
-
-                bool closedInTime = viewerClosed.Wait(TimeSpan.FromSeconds(5));
-                if (!closedInTime && viewer.IsHandleCreated && !viewer.IsDisposed)
+                try
                 {
-                    try { viewer.BeginInvoke((Action)(() => appCtx?.ExitThread())); } catch { }
-                }
-                Assert.True(closedInTime, "Marshaled shutdown did not close log viewer on UI thread in time");
-                Assert.True(uiThread.Join(TimeSpan.FromSeconds(5)), "UI thread did not exit cleanly");
+                    Assert.True(viewerReady.Wait(TimeSpan.FromSeconds(5)), "UI thread failed to open log viewer in time");
+                    Assert.Null(uiSetupException);
+                    Assert.NotNull(viewer);
+                    Assert.True(viewer!.IsHandleCreated);
+                    Assert.True(viewer.InvokeRequired);
 
-                Assert.Null(uiSetupException);
-                Assert.Null(uiThreadException);
-                Assert.True(viewer.IsDisposed);
-                Assert.False(viewer.IsHandleCreated);
-                Assert.NotNull(createdRtb);
-                Assert.True(createdRtb!.SuppressHandleDestroyRethrow);
-                Assert.Equal(1, createdRtb.HandleDestroyAttempts);
-                Assert.True(Logging.RichTextBoxUnavailableForTest);
-                Assert.NotNull(capturedFont);
-                Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
-                Assert.True(toolPanel!.IsDisposed);
-                Assert.All(toolChildren!, child => Assert.True(child.IsDisposed));
+                    // 从非 UI 线程调用 CloseActiveLogViewerForShutdown：必须通过 BeginInvoke 封送到 UI 线程关闭，不抛跨线程异常
+                    Exception? shutdownCallEx = Record.Exception(Logging.CloseActiveLogViewerForShutdown);
+                    Assert.Null(shutdownCallEx);
+                    Assert.Null(Logging.ActiveLogViewerForTest);
+
+                    bool closedInTime = viewerClosed.Wait(TimeSpan.FromSeconds(5));
+                    Assert.True(closedInTime, "Marshaled shutdown did not close log viewer on UI thread in time");
+                    Assert.True(uiThread.Join(TimeSpan.FromSeconds(5)), "UI thread did not exit cleanly");
+
+                    Assert.Null(uiSetupException);
+                    Assert.Null(uiThreadException);
+                    Assert.True(viewer.IsDisposed);
+                    Assert.False(viewer.IsHandleCreated);
+                    Assert.NotNull(createdRtb);
+                    Assert.True(createdRtb!.SuppressHandleDestroyRethrow);
+                    Assert.Equal(1, createdRtb.HandleDestroyAttempts);
+                    Assert.True(Logging.RichTextBoxUnavailableForTest);
+                    Assert.NotNull(capturedFont);
+                    Assert.Throws<ArgumentException>(() => _ = capturedFont!.Height);
+                    Assert.True(toolPanel!.IsDisposed);
+                    Assert.All(toolChildren!, child => Assert.True(child.IsDisposed));
+                }
+                finally
+                {
+                    // 无论中间断言是否提前失败，必须先结束并 Join STA 线程，再退出 using 释放 viewerReady/viewerClosed
+                    if (uiThread.IsAlive)
+                    {
+                        try
+                        {
+                            if (viewer != null && viewer.IsHandleCreated && !viewer.IsDisposed)
+                                viewer.BeginInvoke((Action)(() => appCtx?.ExitThread()));
+                            else
+                                appCtx?.ExitThread();
+                        }
+                        catch { }
+                        uiThread.Join(TimeSpan.FromSeconds(5));
+                    }
+                }
             }
             finally
             {
-                Program.ResetShutdownStateForTest();
+                Program.ResetLifecycleStateForTest();
                 Logging.ResetLogViewerStateForTest();
                 Program.sharedRuntimeHealthProbe = prevHealth;
                 Logging.SwapLogFilePath(prevLogPath);
@@ -1846,6 +1864,283 @@ namespace OLock.Tests
                     throw new FileNotFoundException("Simulated repeated dispose missing assembly", "System.Text.Encoding.CodePages");
                 }
                 base.Dispose(disposing);
+            }
+        }
+
+        [Fact]
+        public void CloseActiveLogViewerForShutdown_WhenHandleNotCreatedAndOffUiThread_DispatchesViaMainUiContextWithoutCrossThreadDispose()
+        {
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var deferredCtx = new SharedDeferredSyncContext();
+            int uiThreadId = Environment.CurrentManagedThreadId;
+            Exception? threadEx = null;
+            ThreadExceptionEventHandler onThreadEx = (_, e) => threadEx ??= e.Exception;
+            Application.ThreadException += onThreadEx;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.ResetLifecycleStateForTest();
+                Program.SetMainUiContextForTest(deferredCtx, uiThreadId);
+
+                // 模拟句柄尚未创建的活跃窗体，但其子控件 RichTextBox 已在 UI 线程创建了原生句柄
+                using var unshownForm = new Form { ShowInTaskbar = false, Opacity = 0 };
+                var childRtb = new FailingHandleDestroyRichTextBox();
+                _ = childRtb.Handle;
+                unshownForm.Controls.Add(childRtb);
+                Assert.False(unshownForm.IsHandleCreated);
+                Assert.True(childRtb.IsHandleCreated);
+
+                Logging.RegisterActiveLogViewerForTest(unshownForm, uiThreadId, childRtb);
+
+                // 从非 UI 线程触发关停：不得直接在后台线程销毁子控件，而应同步置位静默标志并投递到主 UI 上下文
+                Exception? bgEx = null;
+                var bgThread = new Thread(() =>
+                {
+                    try { Logging.CloseActiveLogViewerForShutdown(); }
+                    catch (Exception ex) { bgEx = ex; }
+                }) { IsBackground = true };
+                bgThread.Start();
+                Assert.True(bgThread.Join(TimeSpan.FromSeconds(5)));
+                Assert.Null(bgEx);
+
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(childRtb.SuppressHandleDestroyRethrow);
+                Assert.False(unshownForm.IsDisposed);
+                Assert.Equal(1, deferredCtx.PendingCount);
+
+                // 在 UI 线程排空队列后安全销毁，零 ThreadException
+                deferredCtx.FlushAll();
+                Assert.True(unshownForm.IsDisposed);
+                Assert.True(childRtb.IsDisposed);
+                Assert.Null(threadEx);
+            }
+            finally
+            {
+                Application.ThreadException -= onThreadEx;
+                Program.SetMainUiContextForTest(null);
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+            }
+        }
+
+        [Fact]
+        public void TrySwapBrokenRichTextBoxInPlace_WhenAddOrResumeLayoutFails_PreservesOwnershipAndDisposesRemovedRtb()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_swap_edge_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Exception? threadEx = null;
+            ThreadExceptionEventHandler onThreadEx = (_, e) => threadEx ??= e.Exception;
+            Application.ThreadException += onThreadEx;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                File.WriteAllLines(tempLog, new[]
+                {
+                    $"[{RecentStamp(-10)}] INFO: [App] Swap edge line one",
+                    $"[{RecentStamp(-5)}] ERROR: [App] Swap edge line two"
+                });
+
+                // 场景 A：Controls.Add(newPlainBox) 抛错 -> 旧 RichTextBox 仍留在 Controls 中由窗体保有（无孤儿泄漏）且静默标记已置位
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                DelayedInteractiveFailingRichTextBox? rtbA = null;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbA = new DelayedInteractiveFailingRichTextBox();
+                    return rtbA;
+                };
+                Logging.logViewerFormFactory = _ => new FailingAddPlainTextBoxForm();
+
+                using (Form viewerA = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0))
+                {
+                    Assert.NotNull(rtbA);
+                    var toolPanelA = viewerA.Controls.OfType<FlowLayoutPanel>().Single();
+                    var refreshBtnA = toolPanelA.Controls.OfType<Button>().First();
+                    rtbA!.FailRender = true;
+
+                    refreshBtnA.PerformClick();
+
+                    Assert.True(Logging.RichTextBoxUnavailableForTest);
+                    Assert.True(rtbA.SuppressHandleDestroyRethrow);
+                    Assert.True(viewerA.Controls.Contains(rtbA));
+                    Assert.False(rtbA.IsDisposed);
+                    Assert.Empty(viewerA.Controls.OfType<TextBox>());
+                }
+                Assert.True(rtbA!.IsDisposed);
+                Assert.Null(threadEx);
+
+                // 场景 B：已提交替换后 ResumeLayout(true) 抛错 -> 旧 RichTextBox 仍被无条件释放，新 TextBox 保留完整日志内容而非 "Error: ..."
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+                DelayedInteractiveFailingRichTextBox? rtbB = null;
+                Logging.richTextBoxFactory = () =>
+                {
+                    rtbB = new DelayedInteractiveFailingRichTextBox();
+                    return rtbB;
+                };
+                Logging.logViewerFormFactory = _ => new FailingResumeLayoutAfterSwapForm();
+
+                using (Form viewerB = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0))
+                {
+                    Assert.NotNull(rtbB);
+                    var toolPanelB = viewerB.Controls.OfType<FlowLayoutPanel>().Single();
+                    var refreshBtnB = toolPanelB.Controls.OfType<Button>().First();
+                    rtbB!.FailRender = true;
+
+                    refreshBtnB.PerformClick();
+
+                    Assert.True(rtbB.IsDisposed);
+                    Assert.Empty(viewerB.Controls.OfType<RichTextBox>());
+                    var plainB = viewerB.Controls.OfType<TextBox>().Single();
+                    Assert.Contains("Swap edge line one", plainB.Text);
+                    Assert.Contains("Swap edge line two", plainB.Text);
+                    Assert.DoesNotContain("Error: Simulated", plainB.Text);
+                }
+                Assert.Null(threadEx);
+            }
+            finally
+            {
+                Application.ThreadException -= onThreadEx;
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_SilentDisposeOnProbeFailure_AvoidsDuplicateErrorLogAndClearsErrorCallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_silent_log_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Exception? threadEx = null;
+            ThreadExceptionEventHandler onThreadEx = (_, e) => threadEx ??= e.Exception;
+            Application.ThreadException += onThreadEx;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+
+                FailingRtfProbeAndHandleDestroyRichTextBox? brokenRtb = null;
+                int callbackHits = 0;
+                Logging.richTextBoxFactory = () =>
+                {
+                    brokenRtb = new FailingRtfProbeAndHandleDestroyRichTextBox
+                    {
+                        OnHandleDestroyedError = _ => callbackHits++
+                    };
+                    return brokenRtb;
+                };
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Silent log dedup line" });
+
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                Assert.NotNull(brokenRtb);
+                Assert.Null(threadEx);
+                Assert.Equal(1, callbackHits);
+                Assert.Null(brokenRtb!.OnHandleDestroyedError);
+
+                // 初始化失败日志只记一次，DisposeRichTextBoxSilently 不得再重复写入第二条 handle destroy 堆栈
+                string[] lines = Logging.ReadLogSnapshotLines();
+                Assert.Single(lines, l => l.Contains("RichTextBox initialization failed", StringComparison.Ordinal));
+                Assert.DoesNotContain(lines, l => l.Contains("RichTextBox handle destroy failed", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Application.ThreadException -= onThreadEx;
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ShowLogViewer_EventsAfterDispose_AreIgnoredWithoutReloadingOrLatchingFallback()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_post_dispose_ev_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+
+                string seed = $"[{RecentStamp(-5)}] INFO: [App] Seed content should survive post-dispose click";
+                File.WriteAllLines(tempLog, new[] { seed });
+
+                Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var searchBox = toolPanel.Controls.OfType<TextBox>().Single();
+                var clearBtn = toolPanel.Controls.OfType<Button>().Last();
+                viewer.Dispose();
+
+                Assert.False(Logging.RichTextBoxUnavailableForTest);
+                // 窗体释放后若残留事件被触发，守卫必须直接短路，不得清空磁盘日志或误锁 richTextBoxUnavailable
+                searchBox.Text = "trigger-after-dispose";
+                clearBtn.PerformClick();
+
+                Assert.False(Logging.RichTextBoxUnavailableForTest);
+                Assert.Contains(seed, File.ReadAllText(tempLog));
+            }
+            finally
+            {
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        private sealed class FailingAddPlainTextBoxForm : Form
+        {
+            protected override bool ShowWithoutActivation => true;
+
+            protected override ControlCollection CreateControlsInstance()
+                => new RejectPlainTextBoxControlCollection(this);
+
+            private sealed class RejectPlainTextBoxControlCollection : ControlCollection
+            {
+                public RejectPlainTextBoxControlCollection(Form owner) : base(owner) { }
+
+                public override void Add(Control? value)
+                {
+                    if (value is TextBox)
+                        throw new InvalidOperationException("Simulated Controls.Add failure for fallback TextBox");
+                    base.Add(value);
+                }
+            }
+        }
+
+        private sealed class FailingResumeLayoutAfterSwapForm : Form
+        {
+            private bool threwAfterSwap;
+            protected override bool ShowWithoutActivation => true;
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                if (!threwAfterSwap && Controls.OfType<TextBox>().Any() && !Controls.OfType<RichTextBox>().Any())
+                {
+                    threwAfterSwap = true;
+                    throw new InvalidOperationException("Simulated ResumeLayout failure after committed swap");
+                }
             }
         }
 

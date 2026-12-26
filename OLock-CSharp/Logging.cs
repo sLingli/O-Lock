@@ -35,6 +35,8 @@ namespace OLock
         private static string? logFilePath;
         private static DateTime lastCleanupDate = DateTime.MinValue; // 上次日志清理的日期
         private static Form? activeLogViewer;
+        private static int activeLogViewerOwnerThreadId = -1;
+        private static LogViewerRichTextBox? activeLogViewerRichTextBox;
         private static bool richTextBoxUnavailable;
 
         // 测试注入钩子：默认直连真实 WinForms 控件与字体构造
@@ -49,6 +51,13 @@ namespace OLock
         internal static void ResetLogViewerStateForTest()
         {
             var viewer = Interlocked.Exchange(ref activeLogViewer, null);
+            Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
+            var activeRtb = Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+            if (activeRtb != null)
+            {
+                activeRtb.SuppressHandleDestroyRethrow = true;
+                activeRtb.SuppressHandleDestroyLog = true;
+            }
             if (viewer != null && !viewer.IsDisposed)
             {
                 if (viewer is LogViewerForm viewerForm)
@@ -63,6 +72,13 @@ namespace OLock
             plainTextBoxFactory = () => new TextBox();
         }
 
+        internal static void RegisterActiveLogViewerForTest(Form form, int ownerThreadId, LogViewerRichTextBox? rtb = null)
+        {
+            Volatile.Write(ref activeLogViewerOwnerThreadId, ownerThreadId);
+            Volatile.Write(ref activeLogViewerRichTextBox, rtb);
+            Volatile.Write(ref activeLogViewer, form);
+        }
+
         // .NET 8 下 RichTextBox 不重写 Dispose(bool)，缺失 System.Text.Encoding.CodePages 时异常真正抛在
         // DestroyWindow -> WM_DESTROY -> RichTextBox.OnHandleDestroyed (_textRtf = Rtf)。
         // 在 CatchException 模式下，子控件 NativeWindow.Callback 会直接截获该异常并路由到 Application.ThreadException，
@@ -71,11 +87,18 @@ namespace OLock
         internal class LogViewerRichTextBox : RichTextBox
         {
             private volatile bool suppressHandleDestroyRethrow;
+            private volatile bool suppressHandleDestroyLog;
 
             internal bool SuppressHandleDestroyRethrow
             {
                 get => suppressHandleDestroyRethrow;
                 set => suppressHandleDestroyRethrow = value;
+            }
+
+            internal bool SuppressHandleDestroyLog
+            {
+                get => suppressHandleDestroyLog;
+                set => suppressHandleDestroyLog = value;
             }
 
             internal Action<Exception>? OnHandleDestroyedError { get; set; }
@@ -94,10 +117,19 @@ namespace OLock
                 catch (Exception ex)
                 {
                     richTextBoxUnavailable = true;
-                    try { OnHandleDestroyedError?.Invoke(ex); } catch { }
-                    LogError("Log", $"RichTextBox handle destroy failed, latching plain TextBox fallback: {Describe(ex)}");
+                    // .NET 8 RichTextBox.OnHandleDestroyed 在 _textRtf = Rtf 抛错时会跳过 SystemEvents.UserPreferenceChanged 退订，
+                    // 此处立即清零回调委托，避免其随静态事件被固定至进程退出
+                    Action<Exception>? errorCallback = OnHandleDestroyedError;
+                    OnHandleDestroyedError = null;
+                    try { errorCallback?.Invoke(ex); } catch { }
+                    if (!suppressHandleDestroyLog)
+                        LogError("Log", $"RichTextBox handle destroy failed, latching plain TextBox fallback: {Describe(ex)}");
                     if (!suppressHandleDestroyRethrow && !Program.IsShuttingDown)
                         throw;
+                }
+                finally
+                {
+                    OnHandleDestroyedError = null;
                 }
             }
         }
@@ -107,7 +139,10 @@ namespace OLock
             if (rtb == null)
                 return;
             if (rtb is LogViewerRichTextBox logRtb)
+            {
                 logRtb.SuppressHandleDestroyRethrow = true;
+                logRtb.SuppressHandleDestroyLog = true;
+            }
             try { rtb.Dispose(); } catch { }
         }
 
@@ -130,9 +165,14 @@ namespace OLock
         internal static void CloseActiveLogViewerForShutdown()
         {
             var viewer = Interlocked.Exchange(ref activeLogViewer, null);
+            int ownerThreadId = Interlocked.Exchange(ref activeLogViewerOwnerThreadId, -1);
+            var activeRtb = Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+            if (activeRtb != null)
+                activeRtb.SuppressHandleDestroyRethrow = true;
             if (viewer == null || viewer.IsDisposed)
                 return;
 
+            // 先于异步封送同步置位静默标志，确保即便 Application.Exit() 在 BeginInvoke 落地前先行释放窗口也不会漏出异常
             if (viewer is LogViewerForm viewerForm)
                 viewerForm.SuppressDisposeRethrowForShutdown();
 
@@ -165,10 +205,12 @@ namespace OLock
                 }
             }
 
+            bool isHandleCreated;
             bool invokeRequired;
             try
             {
-                invokeRequired = viewer.IsHandleCreated && viewer.InvokeRequired;
+                isHandleCreated = viewer.IsHandleCreated;
+                invokeRequired = isHandleCreated && viewer.InvokeRequired;
             }
             catch
             {
@@ -179,11 +221,32 @@ namespace OLock
             {
                 try
                 {
-                    viewer.BeginInvoke((Action)CloseAndDisposeOnOwnerThread);
+                    if (!viewer.IsDisposed && viewer.IsHandleCreated)
+                        viewer.BeginInvoke((Action)CloseAndDisposeOnOwnerThread);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 检查 IsHandleCreated 与 BeginInvoke 之间窗体刚被关闭，属正常竞态，不记误导性 ERROR
+                }
+                catch (InvalidOperationException) when (viewer.IsDisposed || !viewer.IsHandleCreated)
+                {
+                    // 句柄已在竞态中销毁，忽略
                 }
                 catch (Exception ex)
                 {
                     LogError("Log", $"Failed to marshal log viewer shutdown to UI thread: {Describe(ex)}");
+                }
+                return;
+            }
+
+            // 若窗体句柄尚未创建且当前不在所属/主 UI 线程，严禁在非 UI 线程直接销毁子控件 HWND，改由主 UI 上下文派发
+            bool onOwnerThread = (ownerThreadId != -1 && Environment.CurrentManagedThreadId == ownerThreadId)
+                || Program.IsOnMainUiThread();
+            if (!isHandleCreated && !onOwnerThread)
+            {
+                if (!Program.TryPostToMainUiContext(CloseAndDisposeOnOwnerThread))
+                {
+                    LogDebug("Log", "Deferred shutdown of uncreated log viewer because caller is off UI thread and main UI context is unavailable");
                 }
                 return;
             }
@@ -455,16 +518,19 @@ namespace OLock
 
         internal static Form ShowLogViewerCore(bool activateOnShow = true, bool showInTaskbar = true, double opacity = 1.0)
         {
-            if (activeLogViewer != null && !activeLogViewer.IsDisposed)
+            Form? existing = Volatile.Read(ref activeLogViewer);
+            if (existing != null && !existing.Disposing && !existing.IsDisposed)
             {
-                if (activeLogViewer.WindowState == FormWindowState.Minimized)
-                    activeLogViewer.WindowState = FormWindowState.Normal;
-                activeLogViewer.Show();
+                if (existing.WindowState == FormWindowState.Minimized)
+                    existing.WindowState = FormWindowState.Normal;
+                existing.Show();
                 if (activateOnShow)
-                    activeLogViewer.Activate();
-                activeLogViewer.BringToFront();
-                return activeLogViewer;
+                    existing.Activate();
+                existing.BringToFront();
+                return existing;
             }
+
+            int creatorThreadId = Environment.CurrentManagedThreadId;
 
             Form? form = null;
             FlowLayoutPanel? createdToolPanel = null;
@@ -600,11 +666,20 @@ namespace OLock
 
                 bool TrySwapBrokenRichTextBoxInPlace()
                 {
-                    RichTextBox? brokenRtb = richLogBox;
+                    RichTextBox? brokenRtb = Volatile.Read(ref richLogBox);
                     if (brokenRtb == null || ownedForm.Disposing || ownedForm.IsDisposed || !ownedForm.Controls.Contains(brokenRtb))
                         return false;
 
+                    // 在修改 Controls 集合前即置位静默标志，防止 Remove 触发父子属性变更引发 RecreateHandle/DestroyHandle 漏出异常
+                    if (brokenRtb is LogViewerRichTextBox brokenLogRtb)
+                    {
+                        brokenLogRtb.SuppressHandleDestroyRethrow = true;
+                        brokenLogRtb.SuppressHandleDestroyLog = true;
+                    }
+
                     TextBox? newPlainBox = null;
+                    bool removedOld = false;
+                    bool committed = false;
                     try
                     {
                         newPlainBox = CreatePlainTextBox();
@@ -612,26 +687,54 @@ namespace OLock
                         try
                         {
                             int childIndex = ownedForm.Controls.GetChildIndex(brokenRtb);
-                            ownedForm.Controls.Remove(brokenRtb);
+                            // 先 Add + SetChildIndex 再 Remove 旧控件：若 Add/SetChildIndex 抛错，旧控件仍在 Controls 中由窗体保有，不泄漏孤儿 HWND
                             ownedForm.Controls.Add(newPlainBox);
                             ownedForm.Controls.SetChildIndex(newPlainBox, childIndex);
+                            ownedForm.Controls.Remove(brokenRtb);
+                            removedOld = true;
                             Volatile.Write(ref richLogBox, null);
+                            if (brokenRtb is LogViewerRichTextBox oldLogRtb)
+                                Interlocked.CompareExchange(ref activeLogViewerRichTextBox, null, oldLogRtb);
                             viewerBox = newPlainBox;
                             newPlainBox = null;
+                            committed = true;
                         }
                         finally
                         {
-                            ownedForm.ResumeLayout(performLayout: true);
+                            try
+                            {
+                                ownedForm.ResumeLayout(performLayout: true);
+                            }
+                            catch (Exception layoutEx)
+                            {
+                                LogError("Log", $"Failed to resume layout after swapping broken RichTextBox: {Describe(layoutEx)}");
+                                if (!committed)
+                                    throw;
+                            }
                         }
 
-                        DisposeRichTextBoxSilently(brokenRtb);
                         return true;
                     }
                     catch (Exception swapEx)
                     {
-                        try { newPlainBox?.Dispose(); } catch { }
+                        if (newPlainBox != null)
+                        {
+                            try
+                            {
+                                if (ownedForm.Controls.Contains(newPlainBox))
+                                    ownedForm.Controls.Remove(newPlainBox);
+                            }
+                            catch { }
+                            try { newPlainBox.Dispose(); } catch { }
+                        }
                         LogError("Log", $"Failed to swap broken RichTextBox to plain TextBox in place: {Describe(swapEx)}");
-                        return false;
+                        return committed;
+                    }
+                    finally
+                    {
+                        // 一旦 brokenRtb 已移出 Controls，无论后续 ResumeLayout 等是否失败都无条件静默释放，杜绝原生 RichEdit HWND 泄漏
+                        if (removedOld)
+                            DisposeRichTextBoxSilently(brokenRtb);
                     }
                 }
 
@@ -651,6 +754,9 @@ namespace OLock
 
                 void RenderFilteredLog()
                 {
+                    if (ownedForm.Disposing || ownedForm.IsDisposed || viewerBox.IsDisposed)
+                        return;
+
                     lastRenderFailedOnRichTextBox = false;
                     bool swappedToPlainTextBox = false;
                     TextBoxBase renderTarget = viewerBox;
@@ -782,6 +888,9 @@ namespace OLock
 
                 void ReloadFromDisk()
                 {
+                    if (ownedForm.Disposing || ownedForm.IsDisposed || viewerBox.IsDisposed)
+                        return;
+
                     try
                     {
                         cachedLines = ReadLogSnapshotLines();
@@ -799,6 +908,8 @@ namespace OLock
 
                 copyBtn.Click += (s, e) =>
                 {
+                    if (ownedForm.Disposing || ownedForm.IsDisposed)
+                        return;
                     if (currentFilteredText.Length > 0)
                     {
                         try
@@ -814,6 +925,8 @@ namespace OLock
 
                 clearBtn.Click += (s, e) =>
                 {
+                    if (ownedForm.Disposing || ownedForm.IsDisposed || viewerBox.IsDisposed)
+                        return;
                     try
                     {
                         lock (logLock)
@@ -845,7 +958,16 @@ namespace OLock
 
                 void CleanupViewerOwnership()
                 {
-                    Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm), ownedForm))
+                    {
+                        Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
+                        Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+                    }
+                    else if (Volatile.Read(ref richLogBox) is LogViewerRichTextBox ownedLogRtb)
+                    {
+                        Interlocked.CompareExchange(ref activeLogViewerRichTextBox, null, ownedLogRtb);
+                    }
+                    Volatile.Write(ref richLogBox, null);
                     // 即使异常 Dispose 导致 ownedForm.Events 暂时保留事件委托引用，也立即清空日志行与过滤文本缓存以便 GC 回收
                     cachedLines = Array.Empty<string>();
                     currentFilteredText = string.Empty;
@@ -868,7 +990,7 @@ namespace OLock
                     viewerForm.AttachDisposeHooks(
                         ex =>
                         {
-                            if (richLogBox != null)
+                            if (Volatile.Read(ref richLogBox) != null)
                                 richTextBoxUnavailable = true;
                             LogError("Log", $"Log viewer dispose failed, latching plain TextBox fallback: {Describe(ex)}");
                         },
@@ -882,17 +1004,28 @@ namespace OLock
 
                 ownedForm.FormClosed += (_, _) =>
                 {
-                    Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm), ownedForm))
+                    {
+                        Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
+                        Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+                    }
                     if (ownedForm is not LogViewerForm)
                         DisposeFontOnce();
                 };
 
                 ownedForm.Disposed += (_, _) => CleanupViewerOwnership();
 
-                activeLogViewer = ownedForm;
+                // 先完成 Show()/Activate() 创建窗体顶层句柄，再对外发布 activeLogViewer，
+                // 消除句柄尚未创建窗口期内非 UI 线程 CloseActiveLogViewerForShutdown() 误判 InvokeRequired == false 的竞态
                 ownedForm.Show();
                 if (activateOnShow)
                     ownedForm.Activate();
+                if (!ownedForm.Disposing && !ownedForm.IsDisposed)
+                {
+                    Volatile.Write(ref activeLogViewerOwnerThreadId, creatorThreadId);
+                    Volatile.Write(ref activeLogViewerRichTextBox, Volatile.Read(ref richLogBox) as LogViewerRichTextBox);
+                    Volatile.Write(ref activeLogViewer, ownedForm);
+                }
                 form = null;
                 return ownedForm;
             }
