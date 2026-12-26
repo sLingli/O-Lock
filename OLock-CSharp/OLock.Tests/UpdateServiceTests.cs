@@ -792,6 +792,10 @@ namespace OLock.Tests
                 Assert.True(applyingDuringRestart);
                 Assert.True(closeBlockedDuringApply);
                 Assert.True(quitBlockedDuringApply);
+                // H4: PumpUntil 尾排空全部延迟队列后再次确认托盘退出确实被拦截（未执行退出回调、未置 ShuttingDown、托盘仍存活）
+                Assert.Equal(0, trayExitCalls);
+                Assert.False(Program.IsShuttingDown);
+                Assert.NotNull(TrayUI.TrayIconForTest);
                 Assert.True(UpdateService.PendingManualRecovery);
                 Assert.False(UpdateForm.IsApplyingUpdate);
                 Assert.False(window.InstallButtonEnabledForTest);
@@ -1630,7 +1634,7 @@ namespace OLock.Tests
                     DownloadUrl = "https://example.com/O-Lock-Lite.zip"
                 };
 
-                // H1/L4: 并发竞速后台 TryEnterApplyPhaseCore 与 UI Dispose，验证 applyGate -> lifecycleGate 严格序列化绝不滞留 IsApplyingUpdate
+                // H1/L4/M6: 并发竞速后台 TryEnterApplyPhaseCore 与 UI Dispose，单轮 try/finally 保证先释放窗体并 Join 后台线程再析构 Barrier
                 for (int i = 0; i < 40; i++)
                 {
                     var window = new UpdateWindow(release, activateOnShow: false)
@@ -1644,8 +1648,14 @@ namespace OLock.Tests
                     {
                         try
                         {
-                            startBarrier.SignalAndWait(5000);
-                            window.TryEnterApplyPhaseForTest();
+                            if (startBarrier.SignalAndWait(5000))
+                                window.TryEnterApplyPhaseForTest();
+                        }
+                        catch (BarrierPostPhaseException)
+                        {
+                        }
+                        catch (ObjectDisposedException)
+                        {
                         }
                         catch (Exception ex)
                         {
@@ -1657,14 +1667,29 @@ namespace OLock.Tests
                     };
                     bgThread.Start();
 
-                    Assert.True(startBarrier.SignalAndWait(5000));
-                    window.Dispose();
-                    Assert.True(bgThread.Join(TimeSpan.FromSeconds(5)));
-                    Assert.Null(bgError);
+                    bool mainEnteredBarrier = false;
+                    try
+                    {
+                        mainEnteredBarrier = startBarrier.SignalAndWait(5000);
+                        Assert.True(mainEnteredBarrier);
+                        window.Dispose();
+                        Assert.True(bgThread.Join(TimeSpan.FromSeconds(5)));
+                        Assert.Null(bgError);
 
-                    Assert.False(UpdateForm.IsApplyingUpdate, $"IsApplyingUpdate stranded after race iteration {i}");
-                    Assert.False(Program.IsApplyingUpdate, $"Program.IsApplyingUpdate stranded after race iteration {i}");
-                    Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                        Assert.False(UpdateForm.IsApplyingUpdate, $"IsApplyingUpdate stranded after race iteration {i}");
+                        Assert.False(Program.IsApplyingUpdate, $"Program.IsApplyingUpdate stranded after race iteration {i}");
+                        Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                    }
+                    finally
+                    {
+                        try { window.Dispose(); } catch { }
+                        if (!mainEnteredBarrier && bgThread.IsAlive)
+                        {
+                            try { startBarrier.RemoveParticipant(); } catch { }
+                        }
+                        if (bgThread.IsAlive)
+                            bgThread.Join(TimeSpan.FromSeconds(5));
+                    }
                 }
             }
             finally
@@ -1781,6 +1806,291 @@ namespace OLock.Tests
             finally
             {
                 UpdateForm.SetActiveWindowForTest(prevActive);
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WithExternalTryEnterApplyPhase_KeepsLocalApplyRefEvenIfExternalExitsMidMove()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_m3_local_ref_{Guid.NewGuid():N}");
+            string staging = Path.Combine(tempDir, "staging");
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            var prevFileMover = UpdateService.fileMover;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExit = Program.exitForUpdateAction;
+
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                File.WriteAllBytes(targetExe, CreateFakePeBytes(0x11));
+                string zipPath = CreateZipWithExe(staging, CreateFakePeBytes(0x22));
+
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.processStarter = _ => Process.GetCurrentProcess();
+
+                bool externalReleased = false;
+                bool applyingAfterExternalExit = false;
+                bool shutdownBlockedByApplyAfterExternalExit = false;
+                bool userShutdownAllowedAfterExternalExit = true;
+
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    if (!externalReleased)
+                    {
+                        externalReleased = true;
+                        // 模拟窗体在非 UserClosing 路径被提前 Dispose 释放了外层 apply 计数
+                        Program.ExitUpdateApplyPhase();
+                        applyingAfterExternalExit = Program.IsApplyingUpdate;
+                        userShutdownAllowedAfterExternalExit = Program.TryBeginUserShutdown(out shutdownBlockedByApplyAfterExternalExit);
+                    }
+                    File.Move(src, dst);
+                };
+
+                await UpdateService.ApplyDownloadedZipAsync(
+                    zipPath,
+                    targetExe,
+                    staging,
+                    CancellationToken.None,
+                    tryEnterApplyPhase: () => Program.TryEnterUpdateApplyPhase());
+
+                Assert.True(externalReleased);
+                Assert.True(applyingAfterExternalExit);
+                Assert.False(userShutdownAllowedAfterExternalExit);
+                Assert.True(shutdownBlockedByApplyAfterExternalExit);
+                Assert.False(Program.IsApplyingUpdate);
+            }
+            finally
+            {
+                UpdateService.fileMover = prevFileMover;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExit;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WithoutExternalTryEnterApplyPhase_EnforcesLocalApplyPhaseAndRejectsWhenShuttingDown()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_m7_null_cb_{Guid.NewGuid():N}");
+            string staging1 = Path.Combine(tempDir, "staging1");
+            string staging2 = Path.Combine(tempDir, "staging2");
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            var prevFileMover = UpdateService.fileMover;
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExit = Program.exitForUpdateAction;
+
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                File.WriteAllBytes(targetExe, CreateFakePeBytes(0x31));
+                string zip1 = CreateZipWithExe(staging1, CreateFakePeBytes(0x32));
+
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.processStarter = _ => Process.GetCurrentProcess();
+
+                // 场景 1: tryEnterApplyPhase == null 时，本地仍获取 activeApplyCount（替换期间为 true，结束后归零）
+                bool sawApplyingDuringMove = false;
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    sawApplyingDuringMove |= Program.IsApplyingUpdate;
+                    File.Move(src, dst);
+                };
+
+                await UpdateService.ApplyDownloadedZipAsync(zip1, targetExe, staging1, CancellationToken.None, tryEnterApplyPhase: null);
+                Assert.True(sawApplyingDuringMove);
+                Assert.False(Program.IsApplyingUpdate);
+
+                // 场景 2: 已处于 ShuttingDown 时，tryEnterApplyPhase == null 分支必须拒绝进入并抛 OperationCanceledException，不触碰原 exe
+                Program.ResetLifecycleStateForTest();
+                Program.ShutdownForExit();
+                string zip2 = CreateZipWithExe(staging2, CreateFakePeBytes(0x33));
+                int moverCalls = 0;
+                UpdateService.fileMover = (src, dst) => { moverCalls++; File.Move(src, dst); };
+
+                await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                    UpdateService.ApplyDownloadedZipAsync(zip2, targetExe, staging2, CancellationToken.None, tryEnterApplyPhase: null));
+                Assert.Equal(0, moverCalls);
+                Assert.False(Directory.Exists(staging2));
+                Assert.Equal(0x32, File.ReadAllBytes(targetExe)[2]);
+            }
+            finally
+            {
+                UpdateService.fileMover = prevFileMover;
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExit;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ApplyDownloadedZipAsync_WhenMoveNewLeavesPartialTargetAndThrows_MovesPartialToFailedAndRestoresOld()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_m7_partial_rb_{Guid.NewGuid():N}");
+            string staging = Path.Combine(tempDir, "staging");
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            var prevFileMover = UpdateService.fileMover;
+            var prevFallback = UpdateService.fallbackUpdaterLauncher;
+            var prevExit = Program.exitForUpdateAction;
+
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                byte[] originalBytes = CreateFakePeBytes(0x41);
+                File.WriteAllBytes(targetExe, originalBytes);
+                string zipPath = CreateZipWithExe(staging, CreateFakePeBytes(0x42));
+
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+
+                bool sawMoveToFailed = false;
+                int fallbackCalls = 0;
+                UpdateService.fallbackUpdaterLauncher = (_, _) => fallbackCalls++;
+                Program.exitForUpdateAction = () => { };
+
+                bool injectedFailure = false;
+                UpdateService.fileMover = (src, dst) =>
+                {
+                    if (!injectedFailure && string.Equals(dst, targetExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        injectedFailure = true;
+                        // 模拟移入新版留下残缺/损坏的 targetExe 后再抛 IOException
+                        File.WriteAllBytes(targetExe, new byte[] { 0x00, 0x01, 0x02 });
+                        throw new IOException("Simulated interrupted move leaving partial target");
+                    }
+                    if (dst.EndsWith(".failed", StringComparison.OrdinalIgnoreCase))
+                        sawMoveToFailed = true;
+                    File.Move(src, dst);
+                };
+
+                await UpdateService.ApplyDownloadedZipAsync(zipPath, targetExe, staging, CancellationToken.None);
+
+                Assert.True(injectedFailure);
+                Assert.True(sawMoveToFailed);
+                Assert.Equal(1, fallbackCalls);
+                Assert.False(UpdateService.PendingManualRecovery);
+                Assert.False(File.Exists(targetExe + ".failed"));
+                Assert.True(File.Exists(targetExe));
+                Assert.Equal(originalBytes, File.ReadAllBytes(targetExe));
+            }
+            finally
+            {
+                UpdateService.fileMover = prevFileMover;
+                UpdateService.fallbackUpdaterLauncher = prevFallback;
+                Program.exitForUpdateAction = prevExit;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task UpdateWindow_WhenPreExecutorUiWriteThrows_ReleasesUpdateActivityAndResetsCheckDownloadState()
+        {
+            var prevSyncCtx = SynchronizationContext.Current;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+
+                var release = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = "1.5.1",
+                    LatestVersion = "1.5.2",
+                    AssetName = "O-Lock-Lite.zip",
+                    DownloadUrl = "https://example.com/O-Lock-Lite.zip"
+                };
+
+                using var window = new UpdateWindow(release, activateOnShow: false)
+                {
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                window.RenderCheckResultForTest(release);
+
+                // 场景 1: StartDownloadAndInstallAsync 在 await executor 之前因 statusLabel.Text 写入抛错 -> 必须释放 activeUpdateCount，不泄漏 Updating
+                int installExecutorCalls = 0;
+                window.installExecutorForTest = (_, _, _, _) =>
+                {
+                    installExecutorCalls++;
+                    return Task.CompletedTask;
+                };
+                bool throwNextInstallStatus = true;
+                EventHandler onInstallStatusChanged = (_, _) =>
+                {
+                    if (throwNextInstallStatus)
+                    {
+                        throwNextInstallStatus = false;
+                        throw new InvalidOperationException("Simulated pre-executor download UI exception");
+                    }
+                };
+                window.StatusLabelForTest.TextChanged += onInstallStatusChanged;
+                try
+                {
+                    await window.RunInstallForTestAsync();
+                }
+                finally
+                {
+                    window.StatusLabelForTest.TextChanged -= onInstallStatusChanged;
+                }
+
+                Assert.Equal(0, installExecutorCalls);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                Assert.False(Program.IsApplyingUpdate);
+                Assert.False(window.IsDownloadingForTest);
+                Assert.True(window.RecheckOrCancelButtonEnabledForTest);
+
+                // 场景 2: RunCheckAsync 在 await checkExecutor 之前因 statusLabel.Text 写入抛错 -> 必须复位 isCheckingUpdate 并恢复重检按钮
+                int checkExecutorCalls = 0;
+                window.checkExecutorForTest = _ =>
+                {
+                    checkExecutorCalls++;
+                    return Task.FromResult(release);
+                };
+                bool throwNextCheckStatus = true;
+                EventHandler onCheckStatusChanged = (_, _) =>
+                {
+                    if (throwNextCheckStatus)
+                    {
+                        throwNextCheckStatus = false;
+                        throw new InvalidOperationException("Simulated pre-executor check UI exception");
+                    }
+                };
+                window.StatusLabelForTest.TextChanged += onCheckStatusChanged;
+                try
+                {
+                    await window.RunCheckForTestAsync();
+                }
+                finally
+                {
+                    window.StatusLabelForTest.TextChanged -= onCheckStatusChanged;
+                }
+
+                Assert.Equal(0, checkExecutorCalls);
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+                Assert.False(window.IsCheckingUpdateForTest);
+                Assert.True(window.RecheckOrCancelButtonEnabledForTest);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
             }
         }
 

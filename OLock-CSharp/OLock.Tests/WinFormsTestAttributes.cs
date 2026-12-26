@@ -223,7 +223,9 @@ namespace OLock.Tests
     internal sealed class WinFormsSafeTestAssemblyRunner : XunitTestAssemblyRunner
     {
         private SynchronizationContext? previousSyncContext;
+        private int setupThreadId = -1;
         private bool installedSyncContext;
+        private bool cleanedSetupThread;
 
         public WinFormsSafeTestAssemblyRunner(
             ITestAssembly testAssembly,
@@ -238,9 +240,14 @@ namespace OLock.Tests
         internal void InvokeSetupSyncContextForTest(int maxParallelThreads)
             => SetupSyncContext(maxParallelThreads);
 
+        internal Task InvokeBeforeTestAssemblyFinishedForTestAsync()
+            => BeforeTestAssemblyFinishedAsync();
+
         protected override void SetupSyncContext(int maxParallelThreads)
         {
             previousSyncContext = SynchronizationContext.Current;
+            setupThreadId = Environment.CurrentManagedThreadId;
+            cleanedSetupThread = false;
             base.SetupSyncContext(maxParallelThreads);
             var current = SynchronizationContext.Current;
             if (current is not AutoInstallDisablingSyncContext)
@@ -254,25 +261,69 @@ namespace OLock.Tests
 
         protected override Task BeforeTestAssemblyFinishedAsync()
         {
-            RestoreAssemblySyncContextIfInstalled();
-            return base.BeforeTestAssemblyFinishedAsync();
+            // 必须保持非 async：若标记为 async，AsyncMethodBuilderCore.Start 会在同步返回时回滚 SynchronizationContext.Current，
+            // 抵消基类与子类的上下文恢复！先调用基类执行 SetSynchronizationContext(originalSyncContext)，再按线程亲和净化恢复。
+            Task baseTask;
+            try
+            {
+                baseTask = base.BeforeTestAssemblyFinishedAsync();
+            }
+            catch
+            {
+                RestoreAssemblySyncContextIfInstalled();
+                throw;
+            }
+
+            if (baseTask.IsCompleted)
+            {
+                RestoreAssemblySyncContextIfInstalled();
+                return baseTask;
+            }
+
+            return baseTask.ContinueWith(
+                completed =>
+                {
+                    RestoreAssemblySyncContextIfInstalled();
+                    completed.GetAwaiter().GetResult();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         public override void Dispose()
         {
-            RestoreAssemblySyncContextIfInstalled();
-            base.Dispose();
+            try
+            {
+                base.Dispose();
+            }
+            finally
+            {
+                RestoreAssemblySyncContextIfInstalled();
+            }
         }
 
         private void RestoreAssemblySyncContextIfInstalled()
         {
             if (!installedSyncContext)
                 return;
-            installedSyncContext = false;
-            if (SynchronizationContext.Current is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext)
+
+            bool onSetupThread = Environment.CurrentManagedThreadId == setupThreadId;
+            if (onSetupThread)
             {
-                SynchronizationContext.SetSynchronizationContext(
-                    previousSyncContext is WindowsFormsSynchronizationContext ? null : previousSyncContext);
+                if (cleanedSetupThread)
+                    return;
+                cleanedSetupThread = true;
+                if (SynchronizationContext.Current is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext)
+                {
+                    SynchronizationContext.SetSynchronizationContext(
+                        previousSyncContext is WindowsFormsSynchronizationContext ? null : previousSyncContext);
+                }
+            }
+            else if (SynchronizationContext.Current is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext)
+            {
+                // 并行运行器跨线程结束时，绝不把入口线程 T0 的 previousSyncContext 回写到工作线程 T1，仅清理残留上下文
+                SynchronizationContext.SetSynchronizationContext(null);
             }
         }
 

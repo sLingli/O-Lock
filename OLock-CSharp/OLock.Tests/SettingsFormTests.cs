@@ -138,19 +138,24 @@ namespace OLock.Tests
 
                 bool disposedEventFired = false;
                 form.Disposed += (_, _) => disposedEventFired = true;
-                form.Controls.Add(new ThrowingOnDisposeControl());
+                var throwingChild = new ThrowingOnDisposeControl(form);
+                form.Controls.Add(throwingChild);
 
                 // 子控件 Dispose 抛错会中断 base.Dispose(true)，跳过 Disposed 事件；
-                // 必须由 SettingsDialogForm.Dispose 的 finally 兜底清理 activeForm、ToolTip 并释放回调引用
+                // 必须由 SettingsDialogForm.Dispose 的 finally 兜底清理 activeForm、ToolTip 并释放回调引用，
+                // 且 disposeEntered 护栏必须同时阻断重入 Dispose() 与重复 Dispose()（子控件只被尝试释放一次）
                 Assert.Throws<InvalidOperationException>(() => form.Dispose());
                 Assert.False(disposedEventFired);
+                Assert.True(throwingChild.AttemptedReentrantDispose);
+                Assert.Equal(1, throwingChild.DisposeAttempts);
                 Assert.False(form.IsHandleCreated);
                 Assert.Null(SettingsForm.ActiveFormForTest);
                 Assert.Equal(1, createdTip!.DisposeCount);
                 Assert.False(SettingsForm.HasDisposeFinallyForTest(form));
 
-                // disposeEntered 护栏保证重复 Dispose 安全幂等、不再抛错也不重复释放
+                // disposeEntered 护栏保证重复 Dispose 安全幂等、不再调用已失败子控件也不重复释放 ToolTip
                 Assert.Null(Record.Exception(() => form.Dispose()));
+                Assert.Equal(1, throwingChild.DisposeAttempts);
                 Assert.Equal(1, createdTip.DisposeCount);
 
                 // 恢复后可正常重开新的设置窗口
@@ -339,6 +344,46 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ShowSettingsWindow_WhenDisposedDuringShutdownAndChildThrows_SuppressesRethrowAndCleansUp()
+        {
+            var prevConfig = Program.config;
+            TrackingToolTip? createdTip = null;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                SettingsForm.ResetSettingsFormStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                SettingsForm.toolTipFactory = () =>
+                {
+                    createdTip = new TrackingToolTip();
+                    return createdTip;
+                };
+
+                Form form = SettingsForm.ShowSettingsWindowCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var throwingChild = new ThrowingOnDisposeControl(form);
+                form.Controls.Add(throwingChild);
+
+                Program.ShutdownForExit();
+                Assert.True(Program.IsShuttingDown);
+
+                // M2: 退出期间 SettingsDialogForm.Dispose 抑制子控件异常重抛，不打断 Application.Exit()，仍完整清理 ToolTip 与句柄
+                Assert.Null(Record.Exception(() => form.Dispose()));
+                Assert.True(throwingChild.AttemptedReentrantDispose);
+                Assert.Equal(1, throwingChild.DisposeAttempts);
+                Assert.False(form.IsHandleCreated);
+                Assert.Null(SettingsForm.ActiveFormForTest);
+                Assert.Equal(1, createdTip!.DisposeCount);
+                Assert.False(SettingsForm.HasDisposeFinallyForTest(form));
+            }
+            finally
+            {
+                SettingsForm.ResetSettingsFormStateForTest();
+                Program.ResetLifecycleStateForTest();
+                Program.config = prevConfig;
+            }
+        }
+
         private sealed class TrackingToolTip : ToolTip
         {
             public int DisposeCount { get; private set; }
@@ -353,14 +398,27 @@ namespace OLock.Tests
 
         private sealed class ThrowingOnDisposeControl : Control
         {
-            private bool threwOnce;
+            private readonly Form? reenterTarget;
+
+            public ThrowingOnDisposeControl(Form? reenterTarget = null)
+            {
+                this.reenterTarget = reenterTarget;
+            }
+
+            public int DisposeAttempts { get; private set; }
+            public bool AttemptedReentrantDispose { get; private set; }
 
             protected override void Dispose(bool disposing)
             {
                 base.Dispose(disposing);
-                if (disposing && !threwOnce)
+                if (disposing)
                 {
-                    threwOnce = true;
+                    DisposeAttempts++;
+                    if (reenterTarget != null && !AttemptedReentrantDispose)
+                    {
+                        AttemptedReentrantDispose = true;
+                        reenterTarget.Dispose();
+                    }
                     throw new InvalidOperationException("simulated child control dispose failure");
                 }
             }

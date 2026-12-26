@@ -1795,6 +1795,116 @@ namespace OLock.Tests
             }
         }
 
+        [Fact]
+        public void ExitUpdateApplyPhase_WhenCalledRedundantlyDuringDownload_DoesNotStealActiveUpdateCount()
+        {
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevStarter = Program.processStarter;
+            int starterCalls = 0;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.BindCurrentThreadAsMainUiForTest();
+                Program.sharedRuntimeHealthProbe = () => false;
+                Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
+
+                // M1: 处于普通下载阶段（activeUpdateCount == 1, activeApplyCount == 0）
+                Assert.True(Program.TryBeginUpdateActivity());
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+                Assert.False(Program.IsApplyingUpdate);
+
+                // 重复/误调 ExitUpdateApplyPhase 不得扣减 activeUpdateCount 或把 LifecycleState 提前重置为 Idle
+                Program.ExitUpdateApplyPhase();
+                Program.ExitUpdateApplyPhase();
+
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+                Assert.False(Program.TryRestartForRuntimeRefresh("m1-redundant-exit-apply"));
+                Assert.Equal(0, starterCalls);
+
+                // 正常成对 Enter/Exit apply 后仍保持 Updating，直到 EndUpdateActivity 才回到 Idle
+                Assert.True(Program.TryEnterUpdateApplyPhase());
+                Assert.True(Program.IsApplyingUpdate);
+                Program.ExitUpdateApplyPhase();
+                Assert.False(Program.IsApplyingUpdate);
+                Assert.Equal(Program.ProcessLifecycleState.Updating, Program.LifecycleState);
+
+                Program.EndUpdateActivity();
+                Assert.Equal(Program.ProcessLifecycleState.Idle, Program.LifecycleState);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.processStarter = prevStarter;
+                Program.ResetLifecycleStateForTest();
+            }
+        }
+
+        [Fact]
+        public async Task ExitWatchdogAndRestartTeardownFailure_AlwaysSchedulesWatchdogWithoutTriggeringRollback()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"olock_m2_teardown_{Guid.NewGuid():N}");
+            string staging = Path.Combine(tempDir, "staging");
+            string targetExe = Path.Combine(tempDir, "OLock.exe");
+            var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExit = Program.exitForUpdateAction;
+            var prevWatchdog = Program.scheduleForcedExitWatchdogAction;
+
+            try
+            {
+                // M2 场景 1: RunExitWithWatchdog 遇到 exitAction 抛错仍必须启动看门狗且不向外抛异常
+                int directWatchdogCalls = 0;
+                Exception? runEx = Record.Exception(() =>
+                    Program.RunExitWithWatchdog(
+                        () => throw new InvalidOperationException("Simulated Application.Exit failure"),
+                        () => directWatchdogCalls++));
+                Assert.Null(runEx);
+                Assert.Equal(1, directWatchdogCalls);
+
+                // M2 场景 2: ApplyDownloadedZipAsync 原地替换成功且新版通过探测存活后，旧进程退场抛错不得抛回 UpdateService 误触发回滚
+                Directory.CreateDirectory(tempDir);
+                byte[] oldBytes = new byte[60 * 1024];
+                oldBytes[0] = 0x4D; oldBytes[1] = 0x5A; oldBytes[2] = 0x51;
+                byte[] newBytes = new byte[60 * 1024];
+                newBytes[0] = 0x4D; newBytes[1] = 0x5A; newBytes[2] = 0x52;
+                File.WriteAllBytes(targetExe, oldBytes);
+                Directory.CreateDirectory(staging);
+                string zipPath = Path.Combine(staging, "O-Lock-Lite.zip");
+                using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+                {
+                    var entry = archive.CreateEntry("OLock.exe");
+                    using var s = entry.Open();
+                    s.Write(newBytes, 0, newBytes.Length);
+                }
+
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                int restartWatchdogCalls = 0;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.processStarter = _ => Process.GetCurrentProcess();
+                Program.scheduleForcedExitWatchdogAction = () => restartWatchdogCalls++;
+                Program.exitForUpdateAction = () => throw new InvalidOperationException("Simulated teardown exit exception");
+
+                await UpdateService.ApplyDownloadedZipAsync(zipPath, targetExe, staging, CancellationToken.None);
+
+                Assert.Equal(1, restartWatchdogCalls);
+                Assert.False(UpdateService.PendingManualRecovery);
+                // 新版 exe 仍稳妥保留在磁盘（未被误回滚为 oldBytes）
+                Assert.Equal(0x52, File.ReadAllBytes(targetExe)[2]);
+            }
+            finally
+            {
+                Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExit;
+                Program.scheduleForcedExitWatchdogAction = prevWatchdog;
+                Program.ResetLifecycleStateForTest();
+                UpdateService.ResetRecoveryStateForTest();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
         private static T RunOnDedicatedBackgroundThread<T>(Func<T> action)
         {
             T result = default!;

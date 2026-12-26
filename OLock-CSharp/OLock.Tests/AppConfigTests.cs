@@ -603,6 +603,128 @@ namespace OLock.Tests
         }
 
         [Fact]
+        public async Task WinFormsSafeTestAssemblyRunner_BeforeTestAssemblyFinished_SanitizesDirtyWinFormsCtxAndRespectsSetupThreadAffinity()
+        {
+            // H3 场景 1：入口线程 T0 初始带脏 WindowsFormsSynchronizationContext，BeforeTestAssemblyFinishedAsync 先跑基类再净化，不得把脏上下文装回 T0
+            SynchronizationContext? t0AfterFinish = null;
+            Task? t0FinishTask = null;
+            Exception? t0Error = null;
+            var t0 = new Thread(() =>
+            {
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                using var dirtyWfCtx = new WindowsFormsSynchronizationContext();
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(dirtyWfCtx);
+                    var assemblyInfo = Reflector.Wrap(typeof(AppConfigTests).Assembly);
+                    var testAssembly = new TestAssembly(assemblyInfo);
+                    using var runner = new WinFormsSafeTestAssemblyRunner(
+                        testAssembly,
+                        Array.Empty<IXunitTestCase>(),
+                        new NullMessageSink(),
+                        new NullMessageSink(),
+                        new NullExecutionOptions());
+
+                    // 使用 maxParallelThreads > 0 使 xUnit 基类安装 MaxConcurrencySyncContext 并记录 dirtyWfCtx 为 originalSyncContext，
+                    // 验证 BeforeTestAssemblyFinishedAsync 先跑基类恢复再由子类净化，不得将 dirtyWfCtx 残留回 T0
+                    runner.InvokeSetupSyncContextForTest(maxParallelThreads: 2);
+                    t0FinishTask = runner.InvokeBeforeTestAssemblyFinishedForTestAsync();
+                    t0AfterFinish = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    t0Error = ex;
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+            t0.Start();
+            Assert.True(t0.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(t0Error);
+            Assert.NotNull(t0FinishTask);
+            await t0FinishTask!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(t0AfterFinish);
+
+            // H3 场景 2：跨线程调用 BeforeTestAssemblyFinishedAsync 时，绝不把 T0 的自定义上下文写到工作线程 T1，且 T0 自身在 Dispose 时仍能还原
+            var t0CustomCtx = new SynchronizationContext();
+            SynchronizationContext? t1AfterFinish = null;
+            SynchronizationContext? t0AfterDispose = null;
+            Task? t1FinishTask = null;
+            Exception? affinityError = null;
+
+            var t0Affinity = new Thread(() =>
+            {
+                SynchronizationContext? prevCtx = SynchronizationContext.Current;
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(t0CustomCtx);
+                    var assemblyInfo = Reflector.Wrap(typeof(AppConfigTests).Assembly);
+                    var testAssembly = new TestAssembly(assemblyInfo);
+                    using (var runner = new WinFormsSafeTestAssemblyRunner(
+                        testAssembly,
+                        Array.Empty<IXunitTestCase>(),
+                        new NullMessageSink(),
+                        new NullMessageSink(),
+                        new NullExecutionOptions()))
+                    {
+                        runner.InvokeSetupSyncContextForTest(maxParallelThreads: -1);
+
+                        Exception? t1Ex = null;
+                        var t1 = new Thread(() =>
+                        {
+                            SynchronizationContext? prevT1 = SynchronizationContext.Current;
+                            try
+                            {
+                                SynchronizationContext.SetSynchronizationContext(new AutoInstallDisablingSyncContext(null));
+                                t1FinishTask = runner.InvokeBeforeTestAssemblyFinishedForTestAsync();
+                                t1AfterFinish = SynchronizationContext.Current;
+                            }
+                            catch (Exception ex)
+                            {
+                                t1Ex = ex;
+                            }
+                            finally
+                            {
+                                SynchronizationContext.SetSynchronizationContext(prevT1);
+                            }
+                        })
+                        {
+                            IsBackground = true
+                        };
+                        t1.Start();
+                        Assert.True(t1.Join(TimeSpan.FromSeconds(5)));
+                        Assert.Null(t1Ex);
+                    }
+                    t0AfterDispose = SynchronizationContext.Current;
+                }
+                catch (Exception ex)
+                {
+                    affinityError = ex;
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                }
+            })
+            {
+                IsBackground = true
+            };
+            t0Affinity.Start();
+            Assert.True(t0Affinity.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(affinityError);
+            Assert.NotNull(t1FinishTask);
+            await t1FinishTask!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(t1AfterFinish);
+            Assert.NotSame(t0CustomCtx, t1AfterFinish);
+            Assert.Same(t0CustomCtx, t0AfterDispose);
+        }
+
+        [Fact]
         public void DisableWinFormsAutoInstallAttribute_ConcurrentTheoryRows_IsolateScopesPerExecutionFlow()
         {
             MethodInfo method = typeof(AppConfigTests).GetMethod(
