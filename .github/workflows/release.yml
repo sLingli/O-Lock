@@ -14,7 +14,7 @@ on:
         type: string
 
 permissions:
-  contents: write   # 创建 Release 与上传附件需要写权限
+  contents: read
 
 defaults:
   run:
@@ -24,14 +24,17 @@ jobs:
   release:
     if: github.event_name == 'push'
     runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write   # 创建 Release 与上传附件仅在此 job 提权
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0   # 完整提交历史，用于生成更新日志
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 8.0.x
 
@@ -73,12 +76,16 @@ jobs:
 
   publish-winget:
     needs: release
-    # 正式版本（不含 '-' 预发布后缀）才自动提交 WinGet；支持手动 workflow_dispatch 单独补推
+    # 正式版本（不含 '-' 预发布后缀）才自动提交 WinGet；支持手动 workflow_dispatch 单独补推，且取消工作流时不再执行
     if: >-
-      always() &&
+      !cancelled() &&
       (needs.release.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped')) &&
       !contains(inputs.release_tag || github.ref_name, '-')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: publish-winget
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -88,18 +95,60 @@ jobs:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           if [ -z "$WINGET_TOKEN" ]; then
-            echo "::notice::未配置仓库 Secret WINGET_TOKEN，已跳过自动推送到 WinGet。请在 Settings -> Secrets and variables -> Actions 中添加 Classic PAT（勾选 public_repo 与 workflow 权限）。"
+            echo "::notice::未配置仓库 Secret WINGET_TOKEN，已跳过自动推送到 WinGet。建议为仅维护 winget-pkgs fork 的专用账号生成 Classic PAT（勾选 public_repo 权限）并配置为 WINGET_TOKEN。"
             echo "configured=false" >> "$GITHUB_OUTPUT"
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # 直接下载固定版本 Komac 并核验 SHA256，避免第三方复合 Action 传递拉取可变 @main 分支造成 WINGET_TOKEN 供应链风险
+      - name: Install pinned Komac with SHA256 verification
+        if: steps.check_token.outputs.configured == 'true'
+        env:
+          KOMAC_VERSION: 2.17.2
+          KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+        run: |
+          set -euo pipefail
+          KOMAC_DIR="${RUNNER_TEMP}/komac"
+          mkdir -p "$KOMAC_DIR"
+          ARCHIVE="${KOMAC_DIR}/komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/russellbanks/Komac/releases/download/v${KOMAC_VERSION}/komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o "$ARCHIVE"
+          echo "${KOMAC_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C "$KOMAC_DIR"
+          KOMAC_BIN="$(find "$KOMAC_DIR" -type f -name komac | head -n 1)"
+          if [ -z "$KOMAC_BIN" ]; then
+            echo "::error::Komac binary not found in verified archive."
+            exit 1
+          fi
+          chmod +x "$KOMAC_BIN"
+          echo "$(dirname "$KOMAC_BIN")" >> "$GITHUB_PATH"
+
       - name: Publish to WinGet
         if: steps.check_token.outputs.configured == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: sLingli.O-Lock
-          installers-regex: '^O-Lock-Full\.zip$'
-          release-tag: ${{ inputs.release_tag || github.ref_name }}
-          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ inputs.release_tag || github.ref_name }}
-          token: ${{ secrets.WINGET_TOKEN }}
+        env:
+          PACKAGE_ID: sLingli.O-Lock
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          FORCE_HYPERLINK: "0"
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag format: ${RELEASE_TAG}"
+            exit 1
+          fi
+          VERSION="${RELEASE_TAG#v}"
+          INSTALLER_URL="$(gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" --jq '.assets[] | select(.name == "O-Lock-Full.zip") | .browser_download_url' | head -n 1)"
+          if [ -z "$INSTALLER_URL" ]; then
+            echo "::error::No O-Lock-Full.zip asset found for ${RELEASE_REPO}@${RELEASE_TAG}."
+            exit 1
+          fi
+          komac list-versions "$PACKAGE_ID" >/dev/null
+          komac sync-fork
+          komac update "$PACKAGE_ID" \
+            --version "$VERSION" \
+            --urls "$INSTALLER_URL" \
+            --release-notes-url "https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}" \
+            --submit
+          komac cleanup --only-merged
