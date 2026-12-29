@@ -1798,14 +1798,24 @@ namespace OLock.Tests
         [Fact]
         public void ExitUpdateApplyPhase_WhenCalledRedundantlyDuringDownload_DoesNotStealActiveUpdateCount()
         {
+            string fakeExe = Path.Combine(Path.GetTempPath(), $"olock_m1_redundant_{Guid.NewGuid():N}.exe");
             var prevHealth = Program.sharedRuntimeHealthProbe;
+            var prevExeProvider = Program.currentExecutablePathProvider;
             var prevStarter = Program.processStarter;
+            var prevProbeMs = Program.updatedProcessStabilityProbeMs;
+            var prevExit = Program.exitForUpdateAction;
+            var prevWatchdog = Program.scheduleForcedExitWatchdogAction;
             int starterCalls = 0;
             try
             {
+                File.WriteAllText(fakeExe, "placeholder");
                 Program.ResetLifecycleStateForTest();
                 Program.BindCurrentThreadAsMainUiForTest();
                 Program.sharedRuntimeHealthProbe = () => false;
+                Program.currentExecutablePathProvider = () => fakeExe;
+                Program.updatedProcessStabilityProbeMs = 0;
+                Program.exitForUpdateAction = () => { };
+                Program.scheduleForcedExitWatchdogAction = () => { };
                 Program.processStarter = _ => { starterCalls++; return Process.GetCurrentProcess(); };
 
                 // M1: 处于普通下载阶段（activeUpdateCount == 1, activeApplyCount == 0）
@@ -1835,7 +1845,38 @@ namespace OLock.Tests
             {
                 Program.SetMainUiContextForTest(null);
                 Program.sharedRuntimeHealthProbe = prevHealth;
+                Program.currentExecutablePathProvider = prevExeProvider;
                 Program.processStarter = prevStarter;
+                Program.updatedProcessStabilityProbeMs = prevProbeMs;
+                Program.exitForUpdateAction = prevExit;
+                Program.scheduleForcedExitWatchdogAction = prevWatchdog;
+                Program.ResetLifecycleStateForTest();
+                try { if (File.Exists(fakeExe)) File.Delete(fakeExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ExitForExternalUpdater_WhenExitActionThrows_IsolatesExceptionAndSchedulesWatchdog()
+        {
+            var prevExit = Program.exitForUpdateAction;
+            var prevWatchdog = Program.scheduleForcedExitWatchdogAction;
+            int watchdogCalls = 0;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.scheduleForcedExitWatchdogAction = () => watchdogCalls++;
+                Program.exitForUpdateAction = () => throw new InvalidOperationException("Simulated external-updater exit failure");
+
+                // M4: ExitForExternalUpdater 走统一 CompleteIrreversibleTeardown，退场异常不得向外抛出且必须拉起看门狗
+                Exception? ex = Record.Exception(Program.ExitForExternalUpdater);
+                Assert.Null(ex);
+                Assert.True(Program.IsShuttingDown);
+                Assert.Equal(1, watchdogCalls);
+            }
+            finally
+            {
+                Program.exitForUpdateAction = prevExit;
+                Program.scheduleForcedExitWatchdogAction = prevWatchdog;
                 Program.ResetLifecycleStateForTest();
             }
         }

@@ -1646,16 +1646,27 @@ namespace OLock.Tests
                     using var startBarrier = new Barrier(2);
                     var bgThread = new Thread(() =>
                     {
+                        bool barrierPassed;
                         try
                         {
-                            if (startBarrier.SignalAndWait(5000))
-                                window.TryEnterApplyPhaseForTest();
+                            barrierPassed = startBarrier.SignalAndWait(5000);
                         }
                         catch (BarrierPostPhaseException)
                         {
+                            return;
                         }
                         catch (ObjectDisposedException)
                         {
+                            return;
+                        }
+
+                        if (!barrierPassed)
+                            return;
+
+                        // M6: 严禁吞掉生产调用 TryEnterApplyPhaseForTest() 中可能出现的 ObjectDisposedException 回归
+                        try
+                        {
+                            window.TryEnterApplyPhaseForTest();
                         }
                         catch (Exception ex)
                         {
@@ -1882,6 +1893,7 @@ namespace OLock.Tests
             string staging1 = Path.Combine(tempDir, "staging1");
             string staging2 = Path.Combine(tempDir, "staging2");
             string targetExe = Path.Combine(tempDir, "OLock.exe");
+            var prevZipExtractor = UpdateService.zipExtractor;
             var prevFileMover = UpdateService.fileMover;
             var prevStarter = Program.processStarter;
             var prevProbeMs = Program.updatedProcessStabilityProbeMs;
@@ -1911,21 +1923,30 @@ namespace OLock.Tests
                 Assert.True(sawApplyingDuringMove);
                 Assert.False(Program.IsApplyingUpdate);
 
-                // 场景 2: 已处于 ShuttingDown 时，tryEnterApplyPhase == null 分支必须拒绝进入并抛 OperationCanceledException，不触碰原 exe
+                // H4 场景 2: 先放行入口 TryBeginUpdateActivity 进入 Task.Run 解压，在 zipExtractor 完成后置位 ShuttingDown，
+                // 确保真正触达 tryEnterApplyPhase == null 下的本地 TryEnterUpdateApplyPhase 闸门并拒绝进入磁盘替换
                 Program.ResetLifecycleStateForTest();
-                Program.ShutdownForExit();
                 string zip2 = CreateZipWithExe(staging2, CreateFakePeBytes(0x33));
+                int extractCalls = 0;
                 int moverCalls = 0;
+                UpdateService.zipExtractor = (srcZip, dstDir) =>
+                {
+                    extractCalls++;
+                    ZipFile.ExtractToDirectory(srcZip, dstDir, overwriteFiles: true);
+                    Program.ShutdownForExit();
+                };
                 UpdateService.fileMover = (src, dst) => { moverCalls++; File.Move(src, dst); };
 
                 await Assert.ThrowsAsync<OperationCanceledException>(() =>
                     UpdateService.ApplyDownloadedZipAsync(zip2, targetExe, staging2, CancellationToken.None, tryEnterApplyPhase: null));
+                Assert.Equal(1, extractCalls);
                 Assert.Equal(0, moverCalls);
                 Assert.False(Directory.Exists(staging2));
                 Assert.Equal(0x32, File.ReadAllBytes(targetExe)[2]);
             }
             finally
             {
+                UpdateService.zipExtractor = prevZipExtractor;
                 UpdateService.fileMover = prevFileMover;
                 Program.processStarter = prevStarter;
                 Program.updatedProcessStabilityProbeMs = prevProbeMs;

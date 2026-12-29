@@ -2085,17 +2085,19 @@ namespace OLock.Tests
 
                 Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
                 var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var refreshBtn = toolPanel.Controls.OfType<Button>().First();
                 var searchBox = toolPanel.Controls.OfType<TextBox>().Single();
                 var clearBtn = toolPanel.Controls.OfType<Button>().Last();
                 viewer.Dispose();
 
                 Assert.False(Logging.RichTextBoxUnavailableForTest);
-                // 窗体释放后若残留事件被触发，守卫必须直接短路，不得清空磁盘日志或误锁 richTextBoxUnavailable
+                // M7: 窗体释放后同时触发刷新/搜索/清空事件，守卫必须直接短路，不得重载磁盘、不得写 ERROR 日志、不得清空磁盘或误锁降级
+                refreshBtn.PerformClick();
                 searchBox.Text = "trigger-after-dispose";
                 clearBtn.PerformClick();
 
                 Assert.False(Logging.RichTextBoxUnavailableForTest);
-                Assert.Contains(seed, File.ReadAllText(tempLog));
+                Assert.Equal(new[] { seed }, Logging.ReadLogSnapshotLines());
             }
             finally
             {
@@ -2105,6 +2107,114 @@ namespace OLock.Tests
                 Logging.SwapLogFilePath(prevLogPath);
                 Program.config = prevConfig;
                 try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CloseActiveLogViewerForShutdown_NonMainUiOwnerWithoutHandle_NeitherDestroysCrossThreadNorMispostsToMainUi()
+        {
+            var deferredCtx = new SharedDeferredSyncContext();
+            int mainUiTid = Environment.CurrentManagedThreadId;
+            try
+            {
+                Logging.ResetLogViewerStateForTest();
+                Program.ResetLifecycleStateForTest();
+                Program.SetMainUiContextForTest(deferredCtx, mainUiTid);
+
+                // H2: 模拟归属于独立 STA 线程（非主 UI 线程）且尚未创建句柄的日志窗
+                int foreignOwnerTid = mainUiTid + 99999;
+                using var foreignForm = new Form { ShowInTaskbar = false, Opacity = 0 };
+                var childRtb = new FailingHandleDestroyRichTextBox();
+                foreignForm.Controls.Add(childRtb);
+                Logging.RegisterActiveLogViewerForTest(foreignForm, foreignOwnerTid, childRtb);
+
+                // 从主 UI 线程调用 CloseActiveLogViewerForShutdown：
+                // 即使当前在主 UI 线程，因 ownerThreadId 明确属于另一线程，也不得误判为所属线程直接销毁，也不得误投递至 mainUiContext
+                Logging.CloseActiveLogViewerForShutdown();
+
+                Assert.Null(Logging.ActiveLogViewerForTest);
+                Assert.True(childRtb.SuppressHandleDestroyRethrow);
+                Assert.False(foreignForm.IsDisposed);
+                Assert.Equal(0, deferredCtx.PendingCount);
+            }
+            finally
+            {
+                Program.SetMainUiContextForTest(null);
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+            }
+        }
+
+        [Fact]
+        public void TrySwapBrokenRichTextBoxInPlace_WhenRemoveThrowsAfterDetach_KeepsNewTextBoxAndDisposesOrphanRtb()
+        {
+            string tempLog = Path.Combine(Path.GetTempPath(), $"olock_viewer_remove_detach_{Guid.NewGuid():N}.log");
+            var prevConfig = Program.config;
+            string? prevLogPath = Logging.SwapLogFilePath(tempLog);
+            var prevHealth = Program.sharedRuntimeHealthProbe;
+            Exception? threadEx = null;
+            ThreadExceptionEventHandler onThreadEx = (_, e) => threadEx ??= e.Exception;
+            Application.ThreadException += onThreadEx;
+            try
+            {
+                Program.ResetLifecycleStateForTest();
+                Program.config = AppConfig.CreateDefault();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = () => true;
+
+                DelayedInteractiveFailingRichTextBox? brokenRtb = null;
+                Logging.richTextBoxFactory = () =>
+                {
+                    brokenRtb = new DelayedInteractiveFailingRichTextBox();
+                    return brokenRtb;
+                };
+                Logging.logViewerFormFactory = _ => new ThrowAfterRemoveRichTextBoxForm();
+                File.WriteAllLines(tempLog, new[] { $"[{RecentStamp(-5)}] INFO: [App] Survives partial Remove throw" });
+
+                using Form viewer = Logging.ShowLogViewerCore(activateOnShow: false, showInTaskbar: false, opacity: 0);
+                var toolPanel = viewer.Controls.OfType<FlowLayoutPanel>().Single();
+                var refreshBtn = toolPanel.Controls.OfType<Button>().First();
+                brokenRtb!.FailRender = true;
+
+                // M3: Controls.Remove(brokenRtb) 在实际移出集合后抛出通知异常 -> 新 TextBox 须保持在位且渲染完整日志，brokenRtb 须被释放防孤儿 HWND
+                refreshBtn.PerformClick();
+
+                Assert.Null(threadEx);
+                Assert.True(brokenRtb.IsDisposed);
+                Assert.Empty(viewer.Controls.OfType<RichTextBox>());
+                var plainBox = viewer.Controls.OfType<TextBox>().Single();
+                Assert.Contains("Survives partial Remove throw", plainBox.Text);
+                Assert.DoesNotContain("Error: Simulated", plainBox.Text);
+            }
+            finally
+            {
+                Application.ThreadException -= onThreadEx;
+                Program.ResetLifecycleStateForTest();
+                Logging.ResetLogViewerStateForTest();
+                Program.sharedRuntimeHealthProbe = prevHealth;
+                Logging.SwapLogFilePath(prevLogPath);
+                Program.config = prevConfig;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
+        }
+
+        private sealed class ThrowAfterRemoveRichTextBoxForm : Form
+        {
+            protected override bool ShowWithoutActivation => true;
+
+            protected override ControlCollection CreateControlsInstance()
+                => new ThrowAfterRemoveControlCollection(this);
+
+            private sealed class ThrowAfterRemoveControlCollection : ControlCollection
+            {
+                public ThrowAfterRemoveControlCollection(Form owner) : base(owner) { }
+
+                public override void Remove(Control? value)
+                {
+                    base.Remove(value);
+                    if (value is RichTextBox)
+                        throw new InvalidOperationException("Simulated AssignParent(null) notification failure after detach");
+                }
             }
         }
 

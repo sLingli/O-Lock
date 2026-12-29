@@ -240,6 +240,14 @@ namespace OLock.Tests
         internal void InvokeSetupSyncContextForTest(int maxParallelThreads)
             => SetupSyncContext(maxParallelThreads);
 
+        internal Task InvokeAfterTestAssemblyStartingForTestAsync()
+            => AfterTestAssemblyStartingAsync();
+
+        internal Task<RunSummary> InvokeRunTestCollectionsForTestAsync(
+            IMessageBus messageBus,
+            CancellationTokenSource cancellationTokenSource)
+            => RunTestCollectionsAsync(messageBus, cancellationTokenSource);
+
         internal Task InvokeBeforeTestAssemblyFinishedForTestAsync()
             => BeforeTestAssemblyFinishedAsync();
 
@@ -261,8 +269,12 @@ namespace OLock.Tests
 
         protected override Task BeforeTestAssemblyFinishedAsync()
         {
-            // 必须保持非 async：若标记为 async，AsyncMethodBuilderCore.Start 会在同步返回时回滚 SynchronizationContext.Current，
-            // 抵消基类与子类的上下文恢复！先调用基类执行 SetSynchronizationContext(originalSyncContext)，再按线程亲和净化恢复。
+            // 必须保持非 async：若标记为 async，AsyncMethodBuilderCore.Start 会在同步返回时回滚 SynchronizationContext.Current。
+            // xUnit 2.5.3 基类会无条件把入口线程 T0 的 originalSyncContext 写回当前线程：
+            // 因此调用基类前先捕获本线程的 preBaseCtx 与归属判定，返回后若在 T0 则按净化后的 previousSyncContext 恢复，
+            // 若在跨线程工作线程 T1 则强制撤销基类写入的 T0 上下文并恢复为净化后的 preBaseCtx，防止 T0 自定义上下文泄漏到 T1。
+            SynchronizationContext? preBaseCtx = SynchronizationContext.Current;
+            bool onSetupThread = Environment.CurrentManagedThreadId == setupThreadId;
             Task baseTask;
             try
             {
@@ -270,20 +282,21 @@ namespace OLock.Tests
             }
             catch
             {
-                RestoreAssemblySyncContextIfInstalled();
+                RestoreAfterBaseAssemblyFinished(onSetupThread, preBaseCtx);
                 throw;
             }
 
             if (baseTask.IsCompleted)
             {
-                RestoreAssemblySyncContextIfInstalled();
+                RestoreAfterBaseAssemblyFinished(onSetupThread, preBaseCtx);
                 return baseTask;
             }
 
             return baseTask.ContinueWith(
                 completed =>
                 {
-                    RestoreAssemblySyncContextIfInstalled();
+                    bool contOnSetupThread = Environment.CurrentManagedThreadId == setupThreadId;
+                    RestoreAfterBaseAssemblyFinished(contOnSetupThread, contOnSetupThread ? preBaseCtx : null);
                     completed.GetAwaiter().GetResult();
                 },
                 CancellationToken.None,
@@ -300,6 +313,31 @@ namespace OLock.Tests
             finally
             {
                 RestoreAssemblySyncContextIfInstalled();
+            }
+        }
+
+        private void RestoreAfterBaseAssemblyFinished(bool onSetupThread, SynchronizationContext? preBaseCtx)
+        {
+            if (!installedSyncContext)
+                return;
+
+            if (onSetupThread)
+            {
+                if (cleanedSetupThread)
+                    return;
+                cleanedSetupThread = true;
+                SynchronizationContext? sanitizedPrev = previousSyncContext is WindowsFormsSynchronizationContext
+                    ? null
+                    : previousSyncContext;
+                SynchronizationContext.SetSynchronizationContext(sanitizedPrev);
+            }
+            else
+            {
+                // 非入口线程：强制撤销基类写入的 T0 originalSyncContext，还原为净化后的本线程原上下文
+                SynchronizationContext? sanitizedThreadCtx = preBaseCtx is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext
+                    ? null
+                    : preBaseCtx;
+                SynchronizationContext.SetSynchronizationContext(sanitizedThreadCtx);
             }
         }
 
@@ -322,7 +360,7 @@ namespace OLock.Tests
             }
             else if (SynchronizationContext.Current is AutoInstallDisablingSyncContext or WindowsFormsSynchronizationContext)
             {
-                // 并行运行器跨线程结束时，绝不把入口线程 T0 的 previousSyncContext 回写到工作线程 T1，仅清理残留上下文
+                // 并行运行器跨线程 Dispose 时，绝不把入口线程 T0 的 previousSyncContext 回写到工作线程 T1，仅清理残留上下文
                 SynchronizationContext.SetSynchronizationContext(null);
             }
         }
