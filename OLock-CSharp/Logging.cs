@@ -31,12 +31,35 @@ namespace OLock
         private const int MinLogRetentionDays = 1;
         private const int MaxLogRetentionDays = 365;
 
+        private sealed class ActiveLogViewerRegistration
+        {
+            public Form Form { get; }
+            public int OwnerThreadId { get; }
+            private LogViewerRichTextBox? richTextBox;
+
+            public ActiveLogViewerRegistration(Form form, int ownerThreadId, LogViewerRichTextBox? richTextBox)
+            {
+                Form = form;
+                OwnerThreadId = ownerThreadId;
+                this.richTextBox = richTextBox;
+            }
+
+            public LogViewerRichTextBox? RichTextBox => Volatile.Read(ref richTextBox);
+
+            public void ClearRichTextBox(LogViewerRichTextBox? expected = null)
+            {
+                if (expected == null)
+                    Interlocked.Exchange(ref richTextBox, null);
+                else
+                    Interlocked.CompareExchange(ref richTextBox, null, expected);
+            }
+        }
+
         private static readonly object logLock = new object();
         private static string? logFilePath;
         private static DateTime lastCleanupDate = DateTime.MinValue; // 上次日志清理的日期
-        private static Form? activeLogViewer;
-        private static int activeLogViewerOwnerThreadId = -1;
-        private static LogViewerRichTextBox? activeLogViewerRichTextBox;
+        private static ActiveLogViewerRegistration? activeLogViewer;
+        private static long shutdownEpoch;
         private static bool richTextBoxUnavailable;
 
         // 测试注入钩子：默认直连真实 WinForms 控件与字体构造
@@ -45,19 +68,19 @@ namespace OLock
         internal static Func<RichTextBox> richTextBoxFactory = () => new LogViewerRichTextBox();
         internal static Func<TextBox> plainTextBoxFactory = () => new TextBox();
 
-        internal static Form? ActiveLogViewerForTest => activeLogViewer;
+        internal static Form? ActiveLogViewerForTest => Volatile.Read(ref activeLogViewer)?.Form;
         internal static bool RichTextBoxUnavailableForTest => richTextBoxUnavailable;
 
         internal static void ResetLogViewerStateForTest()
         {
-            var viewer = Interlocked.Exchange(ref activeLogViewer, null);
-            Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
-            var activeRtb = Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+            var registration = Interlocked.Exchange(ref activeLogViewer, null);
+            var activeRtb = registration?.RichTextBox;
             if (activeRtb != null)
             {
                 activeRtb.SuppressHandleDestroyRethrow = true;
                 activeRtb.SuppressHandleDestroyLog = true;
             }
+            var viewer = registration?.Form;
             if (viewer != null && !viewer.IsDisposed)
             {
                 if (viewer is LogViewerForm viewerForm)
@@ -74,9 +97,7 @@ namespace OLock
 
         internal static void RegisterActiveLogViewerForTest(Form form, int ownerThreadId, LogViewerRichTextBox? rtb = null)
         {
-            Volatile.Write(ref activeLogViewerOwnerThreadId, ownerThreadId);
-            Volatile.Write(ref activeLogViewerRichTextBox, rtb);
-            Volatile.Write(ref activeLogViewer, form);
+            Interlocked.Exchange(ref activeLogViewer, new ActiveLogViewerRegistration(form, ownerThreadId, rtb));
         }
 
         // .NET 8 下 RichTextBox 不重写 Dispose(bool)，缺失 System.Text.Encoding.CodePages 时异常真正抛在
@@ -164,12 +185,18 @@ namespace OLock
         // 供退出流程安全关闭活跃日志窗口，防止 Application.Exit() 释放损坏的 RichTextBox 时抛异常中断退出
         internal static void CloseActiveLogViewerForShutdown()
         {
-            var viewer = Interlocked.Exchange(ref activeLogViewer, null);
-            int ownerThreadId = Interlocked.Exchange(ref activeLogViewerOwnerThreadId, -1);
-            var activeRtb = Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
+            // 先递增 shutdownEpoch 再摘取注册对象，与 ShowLogViewerCore 的“发布后再复核 shutdownEpoch”配对构成全序屏障，消除发布期漏关窗口
+            Interlocked.Increment(ref shutdownEpoch);
+            var registration = Interlocked.Exchange(ref activeLogViewer, null);
+            if (registration == null)
+                return;
+
+            Form viewer = registration.Form;
+            int ownerThreadId = registration.OwnerThreadId;
+            LogViewerRichTextBox? activeRtb = registration.RichTextBox;
             if (activeRtb != null)
                 activeRtb.SuppressHandleDestroyRethrow = true;
-            if (viewer == null || viewer.IsDisposed)
+            if (viewer.IsDisposed)
                 return;
 
             // 先于异步封送同步置位静默标志，确保即便 Application.Exit() 在 BeginInvoke 落地前先行释放窗口也不会漏出异常
@@ -205,12 +232,24 @@ namespace OLock
                 }
             }
 
-            bool isHandleCreated;
-            bool invokeRequired;
+            // 归属线程唯一判定：若记录了所属线程 ID（含独立 STA 窗体），严格仅该线程为所属线程，绝不把主 UI 线程误判为所属线程；
+            // 仅当 ownerThreadId == -1（未记录）时才退回 Program.IsOnMainUiThread()。
+            bool onOwnerThread = ownerThreadId != -1
+                ? Environment.CurrentManagedThreadId == ownerThreadId
+                : Program.IsOnMainUiThread();
+
+            if (onOwnerThread)
+            {
+                CloseAndDisposeOnOwnerThread();
+                return;
+            }
+
+            // 非所属线程严禁穿透直调 CloseAndDisposeOnOwnerThread（杜绝 IsHandleCreated -> InvokeRequired TOCTOU 绕过）：
+            // 优先通过已创建句柄 BeginInvoke 封送；若无句柄且窗体归属于主 UI 线程则投递 mainUiContext。
+            bool invokeRequired = false;
             try
             {
-                isHandleCreated = viewer.IsHandleCreated;
-                invokeRequired = isHandleCreated && viewer.InvokeRequired;
+                invokeRequired = viewer.IsHandleCreated && viewer.InvokeRequired;
             }
             catch
             {
@@ -239,19 +278,17 @@ namespace OLock
                 return;
             }
 
-            // 若窗体句柄尚未创建且当前不在所属/主 UI 线程，严禁在非 UI 线程直接销毁子控件 HWND，改由主 UI 上下文派发
-            bool onOwnerThread = (ownerThreadId != -1 && Environment.CurrentManagedThreadId == ownerThreadId)
-                || Program.IsOnMainUiThread();
-            if (!isHandleCreated && !onOwnerThread)
+            if (ownerThreadId == -1 || Program.IsMainUiThread(ownerThreadId))
             {
                 if (!Program.TryPostToMainUiContext(CloseAndDisposeOnOwnerThread))
                 {
                     LogDebug("Log", "Deferred shutdown of uncreated log viewer because caller is off UI thread and main UI context is unavailable");
                 }
-                return;
             }
-
-            CloseAndDisposeOnOwnerThread();
+            else
+            {
+                LogDebug("Log", $"Skipped cross-thread shutdown of non-main-UI log viewer (ownerThreadId={ownerThreadId}) without a live handle");
+            }
         }
 
         private sealed class LogViewerForm : Form
@@ -518,7 +555,7 @@ namespace OLock
 
         internal static Form ShowLogViewerCore(bool activateOnShow = true, bool showInTaskbar = true, double opacity = 1.0)
         {
-            Form? existing = Volatile.Read(ref activeLogViewer);
+            Form? existing = Volatile.Read(ref activeLogViewer)?.Form;
             if (existing != null && !existing.Disposing && !existing.IsDisposed)
             {
                 if (existing.WindowState == FormWindowState.Minimized)
@@ -531,6 +568,8 @@ namespace OLock
             }
 
             int creatorThreadId = Environment.CurrentManagedThreadId;
+            long openEpoch = Volatile.Read(ref shutdownEpoch);
+            ActiveLogViewerRegistration? registration = null;
 
             Form? form = null;
             FlowLayoutPanel? createdToolPanel = null;
@@ -678,26 +717,41 @@ namespace OLock
                     }
 
                     TextBox? newPlainBox = null;
-                    bool removedOld = false;
+                    bool brokenDetached = false;
                     bool committed = false;
                     try
                     {
                         newPlainBox = CreatePlainTextBox();
                         ownedForm.SuspendLayout();
+                        bool innerFailed = false;
                         try
                         {
                             int childIndex = ownedForm.Controls.GetChildIndex(brokenRtb);
                             // 先 Add + SetChildIndex 再 Remove 旧控件：若 Add/SetChildIndex 抛错，旧控件仍在 Controls 中由窗体保有，不泄漏孤儿 HWND
                             ownedForm.Controls.Add(newPlainBox);
                             ownedForm.Controls.SetChildIndex(newPlainBox, childIndex);
-                            ownedForm.Controls.Remove(brokenRtb);
-                            removedOld = true;
+                            try
+                            {
+                                ownedForm.Controls.Remove(brokenRtb);
+                            }
+                            catch (Exception removeEx) when (!ownedForm.Controls.Contains(brokenRtb))
+                            {
+                                // Remove 已将 brokenRtb 移出 InnerList 但在 AssignParent(null) 通知期抛错：
+                                // newPlainBox 已在位，继续提交状态切换并在 finally 静默释放 brokenRtb，避免窗口变白与孤儿 HWND 泄漏
+                                LogError("Log", $"Broken RichTextBox threw during detach notification after removal, continuing swap: {Describe(removeEx)}");
+                            }
+                            brokenDetached = !ownedForm.Controls.Contains(brokenRtb);
                             Volatile.Write(ref richLogBox, null);
                             if (brokenRtb is LogViewerRichTextBox oldLogRtb)
-                                Interlocked.CompareExchange(ref activeLogViewerRichTextBox, null, oldLogRtb);
+                                registration?.ClearRichTextBox(oldLogRtb);
                             viewerBox = newPlainBox;
                             newPlainBox = null;
                             committed = true;
+                        }
+                        catch
+                        {
+                            innerFailed = true;
+                            throw;
                         }
                         finally
                         {
@@ -708,7 +762,8 @@ namespace OLock
                             catch (Exception layoutEx)
                             {
                                 LogError("Log", $"Failed to resume layout after swapping broken RichTextBox: {Describe(layoutEx)}");
-                                if (!committed)
+                                // 若内层 Add/SetChildIndex 已抛异常，避免 ResumeLayout 的次生异常遮蔽原异常；已提交替换亦保持成功结果
+                                if (!committed && !innerFailed)
                                     throw;
                             }
                         }
@@ -717,7 +772,7 @@ namespace OLock
                     }
                     catch (Exception swapEx)
                     {
-                        if (newPlainBox != null)
+                        if (!committed && newPlainBox != null)
                         {
                             try
                             {
@@ -732,8 +787,13 @@ namespace OLock
                     }
                     finally
                     {
-                        // 一旦 brokenRtb 已移出 Controls，无论后续 ResumeLayout 等是否失败都无条件静默释放，杜绝原生 RichEdit HWND 泄漏
-                        if (removedOld)
+                        // 只要 brokenRtb 已脱离 Controls（含 Remove 半途抛错场景），都无条件静默释放，杜绝原生 RichEdit HWND 泄漏
+                        bool shouldDisposeBroken = brokenDetached;
+                        if (!shouldDisposeBroken)
+                        {
+                            try { shouldDisposeBroken = !ownedForm.IsDisposed && !ownedForm.Controls.Contains(brokenRtb); } catch { }
+                        }
+                        if (shouldDisposeBroken)
                             DisposeRichTextBoxSilently(brokenRtb);
                     }
                 }
@@ -958,14 +1018,11 @@ namespace OLock
 
                 void CleanupViewerOwnership()
                 {
-                    if (ReferenceEquals(Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm), ownedForm))
+                    var currentReg = registration;
+                    if (currentReg != null)
                     {
-                        Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
-                        Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
-                    }
-                    else if (Volatile.Read(ref richLogBox) is LogViewerRichTextBox ownedLogRtb)
-                    {
-                        Interlocked.CompareExchange(ref activeLogViewerRichTextBox, null, ownedLogRtb);
+                        Interlocked.CompareExchange(ref activeLogViewer, null, currentReg);
+                        currentReg.ClearRichTextBox();
                     }
                     Volatile.Write(ref richLogBox, null);
                     // 即使异常 Dispose 导致 ownedForm.Events 暂时保留事件委托引用，也立即清空日志行与过滤文本缓存以便 GC 回收
@@ -1004,27 +1061,53 @@ namespace OLock
 
                 ownedForm.FormClosed += (_, _) =>
                 {
-                    if (ReferenceEquals(Interlocked.CompareExchange(ref activeLogViewer, null, ownedForm), ownedForm))
-                    {
-                        Volatile.Write(ref activeLogViewerOwnerThreadId, -1);
-                        Interlocked.Exchange(ref activeLogViewerRichTextBox, null);
-                    }
+                    var currentReg = registration;
+                    if (currentReg != null)
+                        Interlocked.CompareExchange(ref activeLogViewer, null, currentReg);
                     if (ownedForm is not LogViewerForm)
                         DisposeFontOnce();
                 };
 
                 ownedForm.Disposed += (_, _) => CleanupViewerOwnership();
 
-                // 先完成 Show()/Activate() 创建窗体顶层句柄，再对外发布 activeLogViewer，
-                // 消除句柄尚未创建窗口期内非 UI 线程 CloseActiveLogViewerForShutdown() 误判 InvokeRequired == false 的竞态
+                // 先完成 Show()/Activate() 创建窗体顶层句柄，再通过单一不可变注册对象原子发布，
+                // 并以 shutdownEpoch 双检兜底：若 Show() 期间并发触发了关停，直接在当前所属线程静默关闭，避免漏关新窗体
                 ownedForm.Show();
                 if (activateOnShow)
                     ownedForm.Activate();
                 if (!ownedForm.Disposing && !ownedForm.IsDisposed)
                 {
-                    Volatile.Write(ref activeLogViewerOwnerThreadId, creatorThreadId);
-                    Volatile.Write(ref activeLogViewerRichTextBox, Volatile.Read(ref richLogBox) as LogViewerRichTextBox);
-                    Volatile.Write(ref activeLogViewer, ownedForm);
+                    void CloseAfterConcurrentShutdown()
+                    {
+                        if (ownedForm is LogViewerForm concurrentViewerForm)
+                            concurrentViewerForm.SuppressDisposeRethrowForShutdown();
+                        SuppressRichTextBoxDestroyRethrow(ownedForm);
+                        try { ownedForm.Close(); } catch { }
+                        if (!ownedForm.IsDisposed)
+                        {
+                            try { ownedForm.Dispose(); } catch { }
+                        }
+                    }
+
+                    if (Volatile.Read(ref shutdownEpoch) != openEpoch)
+                    {
+                        CloseAfterConcurrentShutdown();
+                    }
+                    else
+                    {
+                        var createdReg = new ActiveLogViewerRegistration(
+                            ownedForm,
+                            creatorThreadId,
+                            Volatile.Read(ref richLogBox) as LogViewerRichTextBox);
+                        registration = createdReg;
+                        // Interlocked.Exchange 提供全内存屏障，确保与 CloseActiveLogViewerForShutdown 中的 Increment+Exchange 构成严格 Dekker 序
+                        Interlocked.Exchange(ref activeLogViewer, createdReg);
+                        if (Volatile.Read(ref shutdownEpoch) != openEpoch
+                            && ReferenceEquals(Interlocked.CompareExchange(ref activeLogViewer, null, createdReg), createdReg))
+                        {
+                            CloseAfterConcurrentShutdown();
+                        }
+                    }
                 }
                 form = null;
                 return ownedForm;
@@ -1037,8 +1120,9 @@ namespace OLock
                     if (richLogBox is LogViewerRichTextBox logRtb)
                         logRtb.SuppressHandleDestroyRethrow = true;
                 }
-                if (form != null)
-                    Interlocked.CompareExchange(ref activeLogViewer, null, form);
+                var currentReg = registration;
+                if (currentReg != null)
+                    Interlocked.CompareExchange(ref activeLogViewer, null, currentReg);
                 if (form is LogViewerForm failedViewerForm)
                     failedViewerForm.SuppressDisposeRethrowForShutdown();
                 if (unownedLogBox is RichTextBox unownedRtb)

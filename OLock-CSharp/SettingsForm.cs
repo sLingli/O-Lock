@@ -41,7 +41,7 @@ namespace OLock
         {
             private readonly bool activateOnShow;
             private Action? onDisposeFinally;
-            private bool disposeEntered;
+            private int disposeEntered;
 
             protected override bool ShowWithoutActivation => !activateOnShow;
 
@@ -62,9 +62,8 @@ namespace OLock
                     return;
                 }
 
-                if (disposeEntered)
+                if (Disposing || IsDisposed || Interlocked.Exchange(ref disposeEntered, 1) != 0)
                     return;
-                disposeEntered = true;
 
                 try
                 {
@@ -82,9 +81,15 @@ namespace OLock
                     Action? callback = onDisposeFinally;
                     onDisposeFinally = null;
                     try { callback?.Invoke(); } catch { }
+                    // 仅在拥有句柄的 UI 线程上兜底销毁原生句柄，防止跨线程触发同步 SendMessage 死锁
                     if (IsHandleCreated)
                     {
-                        try { DestroyHandle(); } catch { }
+                        bool canDestroyHandle = false;
+                        try { canDestroyHandle = !InvokeRequired; } catch { }
+                        if (canDestroyHandle)
+                        {
+                            try { DestroyHandle(); } catch { }
+                        }
                     }
                 }
             }

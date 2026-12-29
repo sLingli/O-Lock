@@ -330,11 +330,14 @@ namespace OLock
         internal static void BindCurrentThreadAsMainUiForTest(SynchronizationContext? ctx = null)
             => SetMainUiContextForTest(ctx, Environment.CurrentManagedThreadId);
 
-        internal static bool IsOnMainUiThread()
+        internal static bool IsMainUiThread(int threadId)
         {
             int uiThreadId = Volatile.Read(ref mainUiThreadId);
-            return uiThreadId != -1 && Environment.CurrentManagedThreadId == uiThreadId;
+            return uiThreadId != -1 && threadId == uiThreadId;
         }
+
+        internal static bool IsOnMainUiThread()
+            => IsMainUiThread(Environment.CurrentManagedThreadId);
 
         internal static bool TryPostToMainUiContext(Action callback)
         {
@@ -876,7 +879,16 @@ namespace OLock
             monitorGeneration++;
             CancelStartupUpdateCheck();
             if (DrillActive)
-                EndDrill(waitReconnect: false);
+            {
+                try
+                {
+                    EndDrill(waitReconnect: false);
+                }
+                catch (Exception ex)
+                {
+                    LogError("App", $"Failed to end drill during shutdown: {Describe(ex)}");
+                }
+            }
             try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
             var timer = monitorTimer;
             monitorTimer = null!;
@@ -886,7 +898,7 @@ namespace OLock
                 try { timer.Dispose(); } catch { }
             }
             try { Logging.CloseActiveLogViewerForShutdown(); } catch { }
-            DisposeTrayIcon();
+            try { DisposeTrayIcon(); } catch { }
         }
 
         private static void ReleaseSingleInstanceMutex()
@@ -985,6 +997,45 @@ namespace OLock
             }
         }
 
+        // 统一不可逆退场收尾：按步隔离 ShutdownForExit、互斥锁释放与退出动作，
+        // 确保任一步异常都不会跳过互斥锁释放或强制退出看门狗，也不再向上抛回误触发回滚
+        private static void CompleteIrreversibleTeardown(string logCategory, string contextMessage)
+        {
+            bool exitActionCompleted = false;
+            try
+            {
+                ShutdownForExit();
+            }
+            catch (Exception ex)
+            {
+                LogError(logCategory, $"{contextMessage} (ShutdownForExit): {Describe(ex)}");
+            }
+
+            try
+            {
+                ReleaseSingleInstanceMutex();
+            }
+            catch (Exception ex)
+            {
+                LogError(logCategory, $"{contextMessage} (ReleaseSingleInstanceMutex): {Describe(ex)}");
+            }
+
+            try
+            {
+                exitForUpdateAction();
+                exitActionCompleted = true;
+            }
+            catch (Exception ex)
+            {
+                LogError(logCategory, $"{contextMessage} (exitForUpdateAction): {Describe(ex)}");
+            }
+
+            if (!exitActionCompleted)
+            {
+                try { scheduleForcedExitWatchdogAction(); } catch { }
+            }
+        }
+
         internal static void RestartIntoUpdatedExecutable(string exePath)
         {
             LogInfo("Update", $"Restarting into updated executable: {exePath}");
@@ -993,17 +1044,7 @@ namespace OLock
             }
             // 新版已通过 400ms 存活探测并稳定运行；此后进入不可逆退场阶段，
             // 隔离旧进程关窗/退场异常，避免抛回 UpdateService 误触发 TryRollbackExecutable 去挪移正在运行的新版
-            try
-            {
-                ShutdownForExit();
-                ReleaseSingleInstanceMutex();
-                exitForUpdateAction();
-            }
-            catch (Exception exitEx)
-            {
-                LogError("Update", $"Updated executable is running, but old process teardown failed: {Describe(exitEx)}");
-                try { scheduleForcedExitWatchdogAction(); } catch { }
-            }
+            CompleteIrreversibleTeardown("Update", "Updated executable is running, but old process teardown failed");
         }
 
         internal static bool TryRestartForRuntimeRefresh(string reason)
@@ -1082,17 +1123,7 @@ namespace OLock
                     return false;
                 }
 
-                try
-                {
-                    ShutdownForExit();
-                    ReleaseSingleInstanceMutex();
-                    exitForUpdateAction();
-                }
-                catch (Exception exitEx)
-                {
-                    LogError("App", $"Runtime-refreshed executable is running, but old process teardown failed ({reason}): {Describe(exitEx)}");
-                    try { scheduleForcedExitWatchdogAction(); } catch { }
-                }
+                CompleteIrreversibleTeardown("App", $"Runtime-refreshed executable is running, but old process teardown failed ({reason})");
                 return true;
             }
             catch (Exception ex)
@@ -1121,9 +1152,7 @@ namespace OLock
         internal static void ExitForExternalUpdater()
         {
             LogInfo("Update", "Exiting current process for external update script");
-            ShutdownForExit();
-            ReleaseSingleInstanceMutex();
-            exitForUpdateAction();
+            CompleteIrreversibleTeardown("Update", "External updater script launched, but current process teardown failed");
         }
 
         internal static bool IsAutostartEnabled()
